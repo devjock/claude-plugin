@@ -58,6 +58,7 @@ The Chat tab loads the plugin's "Initialize DevJock" skill, but not the plugin's
 ## Troubleshooting
 
 - **Claude says DevJock isn't connected.** Sign in again: in Claude Code type `/mcp` → **devjock** → **Authenticate**; in Claude Desktop reopen the DevJock connector and sign in.
+- **Workforce tools (`manage_task`, `chat_with_worker`, `@workers`) are missing.** The plugin also connects the DevJock Workforce MCP (`https://workforce-mcp.devjock.com/mcp/`). Type `/mcp` → **workforce** → **Authenticate** and sign in with the same DevJock account. If you added a `workforce` server by hand earlier, remove it (`claude mcp remove workforce -s user`) so you do not run two copies.
 - **The browser says "can't connect" partway through sign-in.** You took a little too long on the approval screens. Try again and move a bit faster.
 - **"Initialize DevJock" says DevJock isn't connected in the Chat tab.** Chat doesn't use the plugin's connector. Add the DevJock connector (steps above), or switch to Cowork.
 
