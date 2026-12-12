@@ -1,7 +1,7 @@
 {
   "name": "devjock",
   "displayName": "DevJock",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Give Claude a persistent brain and a team — agents on GPT, Grok and dozens of other models, with memory and controls that survive every conversation.",
   "author": {
     "name": "DevJock",
@@ -27,6 +27,10 @@
     "devjock": {
       "type": "http",
       "url": "https://tasks-mcp.devjock.com/mcp/"
+    },
+    "workforce": {
+      "type": "http",
+      "url": "https://workforce-mcp.devjock.com/mcp/"
     }
   }
 }
