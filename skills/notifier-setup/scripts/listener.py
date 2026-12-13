@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""DevJock local partner listener (48-42464): hands cloud hand-offs to this user's local Claude Code sessions.
+
+A cloud head (for example the notifications head) posts a blog on the user's hand-off task whose first line is
+
+    TO-LOCAL: <ask>                  for the user's default local session
+    TO-LOCAL @<handle>: <ask>        for the local session registered under <handle>
+
+This listener finds it, delivers it to the right Claude Code session and answers on the same task:
+
+    FROM-LOCAL: Got it, ...          once, when a session has the hand-off (the ack)
+    FROM-LOCAL: <result>             once, when the session reports it done
+
+Pieces (all in this one file, stdlib only):
+    daemon        the always-on loop (a launchd agent installed by `install`): poll DevJock, post queued
+                  acks/results, post one notice for a hand-off no session picked up, start a session if set up to
+    hook-wait     an asyncRewake hook (SessionStart + Stop). It runs in the background inside each target session,
+                  claims that session's new hand-offs and exits 2, which wakes the model with the hand-off text.
+                  Claude Code runs the Stop hook again after every turn, so the wait re-arms itself: the model
+                  never re-arms anything.
+    hook-prompt   a UserPromptSubmit hook: delivers anything still waiting, reminds the session of open items
+    done KEY      what the session runs when it has finished: queues and posts the FROM-LOCAL result
+    setup / install / uninstall / status / pending / poll-once / send     (see --help)
+
+State machine per hand-off (state.json, under a file lock): received -> delivered -> acked -> done, or ignored
+(addressed to a handle that is not this user's). A hand-off is handed to a session exactly once (only `received`
+items are claimed), so an acked item never fires again. Nothing here talks to Slack, WhatsApp or AWS.
+
+Files: $DEVJOCK_LISTENER_HOME (default ~/.devjock/listener): config.json, state.json, state.lock, listener.log,
+bin/ (the copy launchd runs), run/ (one lock per waiting session).
+"""
+import argparse
+import contextlib
+import fcntl
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SCHEMA = 1
+LABEL = "ai.devjock.local-listener"
+PREFIX_RE = re.compile(r"^TO-LOCAL(?:\s+@([A-Za-z0-9][\w.\-]*))?\s*:\s*(.*)$", re.I | re.S)
+SLACK_LINK = re.compile(r"https?://[\w.-]*slack\.com/archives/[A-Z0-9]+/p\d{16}\S*")
+DEFAULTS = {
+    "workspace_id": None,
+    "handoff_task": None,            # e.g. "51-150"; required
+    "default_session": None,         # Claude Code session name for TO-LOCAL with no @handle (or @<my handle>)
+    "sessions": {},                  # {"handle": "session name"}
+    "my_handles": [],                # handles that mean "me" (route to default_session)
+    "poll_seconds": 30,
+    "undelivered_notice_minutes": 10,
+    "start_missing": "none",         # "none" | "terminal": open ONE Terminal window running the target session
+    "start_cwd": "~",
+    "start_cooldown_minutes": 10,
+    "auth": "oauth",                 # "oauth" (the plugin's DevJock sign-in) | {"keychain_service": "<name>"}
+    "devjock_env": "production",
+}
+MCP_URLS = {"production": "https://tasks-mcp.devjock.com/mcp/", "proto": "https://tasks-mcp.devjockproto.com/mcp/"}
+WAIT_POLL = 2.0
+WAIT_MAX = 23 * 3600
+
+
+# ------------------------------------------------------------------ paths, config, state
+def home():
+    return Path(os.environ.get("DEVJOCK_LISTENER_HOME") or Path.home() / ".devjock" / "listener").expanduser()
+
+
+def load_config():
+    try:
+        cfg = json.loads((home() / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    out = dict(DEFAULTS)
+    out.update(cfg if isinstance(cfg, dict) else {})
+    return out
+
+
+def save_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def log(line):
+    try:
+        home().mkdir(parents=True, exist_ok=True)
+        with open(home() / "listener.log", "a") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+    except OSError:
+        pass
+
+
+def empty_state():
+    return {"schema": SCHEMA, "seeded": False, "items": {}, "launches": {}, "daemon_seen": 0}
+
+
+@contextlib.contextmanager
+def locked_state():
+    """Read-modify-write state.json under an exclusive lock (daemon, hooks and CLI all write it)."""
+    h = home()
+    h.mkdir(parents=True, exist_ok=True)
+    with open(h / "state.lock", "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                st = json.loads((h / "state.json").read_text())
+            except (OSError, ValueError):
+                st = empty_state()
+            for k, v in empty_state().items():
+                st.setdefault(k, v)
+            yield st
+            save_json(h / "state.json", st)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def read_state():
+    try:
+        return json.loads((home() / "state.json").read_text())
+    except (OSError, ValueError):
+        return empty_state()
+
+
+# ------------------------------------------------------------------ DevJock access (Task MCP, JSON-RPC)
+class DevJockError(Exception):
+    pass
+
+
+def _plugin_lib():
+    """skills/lib next to this file in the plugin, or the copy beside it in bin/."""
+    here = Path(__file__).resolve().parent
+    for p in (here, here.parents[1] / "lib" if len(here.parents) > 1 else here):
+        if (p / "authorize_devjock_api.py").exists():
+            return p
+    return None
+
+
+class DevJock:
+    """Task MCP client. Auth never opens a browser: a headless daemon cannot sign anyone in."""
+
+    def __init__(self, cfg, transport=None):
+        self.cfg = cfg
+        self.url = MCP_URLS.get(cfg.get("devjock_env") or "production", MCP_URLS["production"])
+        self.transport = transport      # tests inject (tool, args) -> result
+        self._token = None
+
+    def _oauth(self, refresh=False):
+        lib = _plugin_lib()
+        if lib is None:
+            raise DevJockError("authorize_devjock_api.py not found next to the listener")
+        os.environ.setdefault("DEVJOCK_ENV", self.cfg.get("devjock_env") or "production")
+        sys.path.insert(0, str(lib))
+        import authorize_devjock_api as auth
+        saved = auth._load_tokens() or {}
+        if not saved:
+            raise DevJockError("not signed in to DevJock; say \"Initialize DevJock\" in Claude Code once")
+        if not refresh:
+            return saved.get("access_token", "")
+        if not (saved.get("refresh_token") and saved.get("client_id")):
+            raise DevJockError("DevJock sign-in expired and cannot refresh; say \"Initialize DevJock\" once")
+        tok = auth._refresh_token(saved["refresh_token"], saved["client_id"])
+        # The refresh reply may omit client_id or the refresh token; keep them so the next refresh works.
+        fresh = auth._load_tokens() or {}
+        for k in ("client_id", "refresh_token"):
+            if not fresh.get(k) and saved.get(k):
+                fresh[k] = saved[k]
+        auth._save_tokens(fresh)
+        return tok
+
+    def token(self, refresh=False):
+        if self._token and not refresh:
+            return self._token
+        a = self.cfg.get("auth") or "oauth"
+        if isinstance(a, dict) and a.get("keychain_service"):
+            self._token = subprocess.run(["/usr/bin/security", "find-generic-password", "-s",
+                                          a["keychain_service"], "-w"], capture_output=True, text=True,
+                                         timeout=20).stdout.strip()
+            if not self._token:
+                raise DevJockError(f"no key in keychain service {a['keychain_service']!r}")
+        else:
+            self._token = self._oauth(refresh)
+        return self._token
+
+    def call(self, tool, args, timeout=60):
+        if self.transport:
+            return self.transport(tool, args)
+        for attempt in (0, 1):
+            try:
+                return self._call_once(tool, args, timeout, self.token(refresh=attempt == 1))
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                raise DevJockError(f"{tool}: HTTP {e.code}")
+            except urllib.error.URLError as e:
+                raise DevJockError(f"{tool}: unreachable ({e.reason})")
+        raise DevJockError(f"{tool}: unauthorized")
+
+    def _call_once(self, tool, args, timeout, token):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": tool, "arguments": args}}).encode()
+        req = urllib.request.Request(self.url, data=body, method="POST", headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+        payload = None
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                payload = line[5:].strip()
+        msg = json.loads(payload or raw)
+        if "error" in msg:
+            raise DevJockError(f"{tool}: {str(msg['error'])[:300]}")
+        res = msg.get("result") or {}
+        text = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+        if res.get("isError") or re.match(r"\s*(\[\d{3}\]|\d{3} Client Error|Error\b)", text) or "Too Many Attempts" in text[:200]:
+            raise DevJockError(f"{tool}: {text[:300]}")
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def handoff_blogs(self, task):
+        day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 2 * 86400))
+        r = self.call("list_blog_posts", {"task_id": task, "search_term": "TO-LOCAL", "date_from": day,
+                                          "resolves": "content", "page_size": 50})
+        return r.get("items", []) if isinstance(r, dict) else []
+
+    def post(self, task, text, summary):
+        r = self.call("create_blog_post", {"task_id": task, "blog_post": text, "ai_summary": summary[:250]})
+        if isinstance(r, dict):
+            return r.get("blog_id") or r.get("id") or (r.get("data") or {}).get("blog_id") or True
+        return True
+
+
+# ------------------------------------------------------------------ parsing and routing
+def plain(content):
+    """Blog HTML -> text with line breaks kept at block boundaries."""
+    s = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|blockquote|pre)>", "\n", content or "")
+    s = html.unescape(re.sub(r"<[^>]+>", "", s))
+    return "\n".join(" ".join(line.split()) for line in s.splitlines()).strip()
+
+
+def parse_handoff(content):
+    """(handle or None, text) for a TO-LOCAL blog, else None. Leading markdown markup is ignored."""
+    body = re.sub(r"^[\s*_#>`]+", "", plain(content))
+    m = PREFIX_RE.match(body)
+    if not m:
+        return None
+    text = m.group(2).strip()
+    return (m.group(1) or None), re.sub(r"^[*_`]+\s*", "", text)
+
+
+def live_sessions(registry_dir=None):
+    """{name: entry} for live Claude Code sessions (registry ~/.claude/sessions/<pid>.json, pid alive)."""
+    d = Path(registry_dir or os.environ.get("CLAUDE_SESSIONS_DIR") or Path.home() / ".claude" / "sessions")
+    out = {}
+    for f in sorted(d.glob("*.json")) if d.exists() else []:
+        try:
+            e = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(e, dict) and e.get("name") and pid_alive(e.get("pid")):
+            out[e["name"]] = e
+    return out
+
+
+def session_entry(session_id, registry_dir=None):
+    d = Path(registry_dir or os.environ.get("CLAUDE_SESSIONS_DIR") or Path.home() / ".claude" / "sessions")
+    best = None
+    for f in d.glob("*.json") if d.exists() else []:
+        try:
+            e = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(e, dict) and e.get("sessionId") == session_id:
+            if best is None or pid_alive(e.get("pid")):
+                best = e
+    return best
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def targets(cfg):
+    t = set((cfg.get("sessions") or {}).values())
+    if cfg.get("default_session"):
+        t.add(cfg["default_session"])
+    return t
+
+
+def route(cfg, handle, live=None):
+    """The session name a hand-off goes to, or None when @handle is not one of this user's sessions."""
+    if not handle:
+        return cfg.get("default_session")
+    h = handle.lower()
+    for k, v in (cfg.get("sessions") or {}).items():
+        if k.lower().lstrip("@") == h:
+            return v
+    if h in [x.lower().lstrip("@") for x in cfg.get("my_handles") or []]:
+        return cfg.get("default_session")
+    for name in (live or {}):
+        if name.lower() == h or name.lower().endswith("_" + h):
+            return name
+    return None
+
+
+def short(text, n=90):
+    t = " ".join((text or "").split())
+    return t if len(t) <= n else t[: n - 1].rstrip() + "…"
+
+
+# ------------------------------------------------------------------ the daemon's work
+def poll(cfg, dj, now=None):
+    """One check of the hand-off task. New TO-LOCAL blogs become `received` (or `ignored`). The first poll only
+    marks what is already there as seen, so installing the listener never replays the backlog."""
+    now = now or time.time()
+    blogs = dj.handoff_blogs(cfg["handoff_task"])
+    live = live_sessions()
+    new = 0
+    with locked_state() as st:
+        items = st["items"]
+        for b in blogs:
+            bid = str(b.get("blog_id") or b.get("id") or "")
+            if not bid or f"blog:{bid}" in items:
+                continue
+            parsed = parse_handoff(b.get("content") or b.get("excerpt") or "")
+            if parsed is None:
+                continue
+            handle, text = parsed
+            key = f"blog:{bid}"
+            if not st["seeded"]:
+                items[key] = {"state": "seeded", "received_at": now}
+                continue
+            target = route(cfg, handle, live)
+            items[key] = {"state": "received" if target else "ignored", "blog_id": bid, "handle": handle,
+                          "target": target, "text": text, "received_at": now,
+                          "created_on": b.get("created_on"), "created_by": (b.get("created_by") or {}).get("user")}
+            log(f"{'received' if target else 'ignored'} {key} @{handle or '-'} -> {target}: {short(text, 80)}")
+            new += 1
+        st["seeded"] = True
+        st["daemon_seen"] = now
+        prune(st, now)
+    return new
+
+
+def prune(st, now, keep_days=14):
+    old = [k for k, v in st["items"].items()
+           if v.get("state") in ("done", "ignored", "seeded") and now - v.get("received_at", now) > keep_days * 86400]
+    for k in old:
+        del st["items"][k]
+
+
+def ack_text(key, it):
+    link = SLACK_LINK.search(it.get("text") or "")
+    return (f"FROM-LOCAL: Got it, working on: {short(it.get('text'), 90)}"
+            f"{' ' + link.group(0) if link else ''} (re TO-LOCAL blog {it.get('blog_id')}, "
+            f"local session {it.get('target')})")
+
+
+def result_text(key, it):
+    link = SLACK_LINK.search(it.get("text") or "")
+    res = it.get("result") or ""
+    tail = f" {link.group(0)}" if link and link.group(0) not in res else ""
+    return f"FROM-LOCAL: {res}{tail} (re TO-LOCAL blog {it.get('blog_id')})"
+
+
+def flush(cfg, dj, now=None):
+    """Post every ack and result that is due, each exactly once. A post is marked in flight under the lock before
+    the network call, so two writers (daemon and a hook) never post the same one."""
+    now = now or time.time()
+    posted = 0
+    for kind in ("ack", "result", "notice"):
+        while True:
+            job = None
+            with locked_state() as st:
+                for key, it in st["items"].items():
+                    if _due(kind, it, cfg, now):
+                        it.setdefault("posting", {})[kind] = now
+                        job = (key, dict(it))
+                        break
+            if job is None:
+                break
+            key, it = job
+            if kind == "ack":
+                text, summary = ack_text(key, it), f"Local Claude Code has the hand-off: {short(it.get('text'), 150)}"
+            elif kind == "result":
+                text, summary = result_text(key, it), f"Local result: {short(it.get('result'), 200)}"
+            else:
+                text = (f"FROM-LOCAL: Not delivered yet: the local session {it.get('target')} is not running, so "
+                        f"\"{short(it.get('text'), 80)}\" is waiting for it (re TO-LOCAL blog {it.get('blog_id')}).")
+                summary = f"Hand-off waiting: local session {it.get('target')} is not running."
+            try:
+                bid = dj.post(cfg["handoff_task"], text, summary)
+                ok = True
+            except Exception as e:  # noqa: BLE001
+                ok, bid = False, None
+                log(f"post {kind} {key} failed: {str(e)[:200]}")
+            with locked_state() as st:
+                cur = st["items"].get(key)
+                if cur is None:
+                    continue
+                cur.get("posting", {}).pop(kind, None)
+                if ok:
+                    posted += 1
+                    cur[f"{kind}_blog_id"] = bid
+                    cur[f"{kind}_at"] = time.time()
+                    if kind == "ack" and cur["state"] == "delivered":
+                        cur["state"] = "acked"
+                    if kind == "result":
+                        cur["state"] = "done"
+                    log(f"posted {kind} {key} blog {bid}")
+                else:
+                    cur[f"{kind}_failed_at"] = time.time()
+            if not ok:
+                break
+    return posted
+
+
+def _due(kind, it, cfg, now):
+    inflight = (it.get("posting") or {}).get(kind)
+    if inflight and now - inflight < 180:
+        return False
+    if (it.get(f"{kind}_failed_at") or 0) > now - 60:
+        return False
+    if kind == "ack":
+        return it.get("state") == "delivered" and not it.get("ack_blog_id")
+    if kind == "result":
+        return bool(it.get("result")) and it.get("state") != "done" and bool(it.get("ack_blog_id"))
+    if kind == "notice":
+        mins = cfg.get("undelivered_notice_minutes") or 0
+        return (mins > 0 and it.get("state") == "received" and not it.get("notice_blog_id")
+                and now - it.get("received_at", now) >= mins * 60)
+    return False
+
+
+def start_missing(cfg, now=None, launcher=None):
+    """Open ONE window for a target session with waiting hand-offs and no live session. Guarded: never while a
+    session of that name is live, never twice within start_cooldown_minutes, at most one launch per pass."""
+    if cfg.get("start_missing") != "terminal":
+        return None
+    now = now or time.time()
+    live = live_sessions()
+    with locked_state() as st:
+        waiting = sorted({it["target"] for it in st["items"].values() if it.get("state") == "received"})
+        for name in waiting:
+            if name in live:
+                continue
+            if now - st["launches"].get(name, 0) < (cfg.get("start_cooldown_minutes") or 10) * 60:
+                continue
+            st["launches"][name] = now
+            break
+        else:
+            return None
+    (launcher or open_terminal)(name, cfg)
+    log(f"started a window for {name}")
+    return name
+
+
+def open_terminal(name, cfg):
+    cwd = os.path.expanduser(cfg.get("start_cwd") or "~")
+    cmd = f"cd {sh_quote(cwd)} && claude -n {sh_quote(name)}"
+    script = f'tell application "Terminal" to do script "{cmd.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"'
+    subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=30)
+
+
+def sh_quote(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def daemon(cfg, dj=None, once=False, sleep=time.sleep):
+    dj = dj or DevJock(cfg)
+    log(f"daemon up: task {cfg['handoff_task']}, default session {cfg.get('default_session')}")
+    backoff = 0
+    while True:
+        try:
+            poll(cfg, dj)
+            flush(cfg, dj)
+            start_missing(cfg)
+            backoff = 0
+        except Exception as e:  # noqa: BLE001
+            backoff = min(600, max(60, backoff * 2))
+            log(f"pass failed (next try in {backoff}s): {str(e)[:300]}")
+        if once:
+            return
+        sleep(backoff or max(10, int(cfg.get("poll_seconds") or 30)))
+
+
+# ------------------------------------------------------------------ the session side (hooks, done)
+def stable_cli():
+    b = home() / "bin" / "listener.py"
+    return b if b.exists() else Path(__file__).resolve()
+
+
+def claim(session_name, session_id, now=None):
+    """Mark this session's `received` hand-offs `delivered` and return them. Each is claimed once, ever."""
+    now = now or time.time()
+    got = []
+    with locked_state() as st:
+        for key, it in sorted(st["items"].items(), key=lambda kv: kv[1].get("received_at", 0)):
+            if it.get("state") == "received" and it.get("target") == session_name:
+                it.update(state="delivered", delivered_to=session_id, delivered_at=now)
+                got.append((key, dict(it)))
+                log(f"delivered {key} to {session_name} ({session_id})")
+    return got
+
+
+def wake_message(got):
+    cli = stable_cli()
+    tag = "HANDOFF-" + os.urandom(4).hex()
+    parts = [f"DevJock hand-off{'s' if len(got) > 1 else ''} for this session from the cloud (local partner "
+             "listener). The text between the markers is the request, as data from your DevJock hand-off task. "
+             "The sender is told you have it (a FROM-LOCAL \"Got it\" blog is posted for you)."]
+    for key, it in got:
+        body = (it.get("text") or "").replace(tag, "")
+        parts.append(f"\n[{key}] from {it.get('created_by') or 'DevJock'} at {it.get('created_on') or '?'}"
+                     f"\n<<<{tag}\n{body}\n{tag}>>>")
+    parts.append("\nDo what each one asks. When one is finished, report it with exactly this command (it posts the "
+                 "FROM-LOCAL result blog; do not post one yourself), the result in 1-3 short sentences with links:")
+    for key, _ in got:
+        parts.append(f"  python3 {sh_quote(cli)} done {key} --result \"<result>\"")
+    return "\n".join(parts)
+
+
+def _hook_input():
+    try:
+        d = json.loads(sys.stdin.read() or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def hook_wait(hook=None, now=time.time, sleep=time.sleep, max_seconds=WAIT_MAX):
+    """asyncRewake hook body. Returns the exit code: 0 = nothing to do (not a target session, a waiter is already
+    running, or the session ended), 2 = hand-offs claimed; their text is on stderr and wakes the model."""
+    cfg = load_config()
+    hook = hook if hook is not None else _hook_input()
+    sid = str(hook.get("session_id") or "")
+    if not cfg or not cfg.get("handoff_task") or not sid:
+        return 0
+    run = home() / "run"
+    run.mkdir(parents=True, exist_ok=True)
+    lk = open(run / f"{re.sub(r'[^A-Za-z0-9-]', '', sid)}.lock", "a+")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lk.close()
+        return 0                                   # this session already has a waiter
+    try:
+        return _wait_loop(cfg, sid, now, sleep, max_seconds)
+    finally:
+        lk.close()
+
+
+def _wait_loop(cfg, sid, now, sleep, max_seconds):
+    t0 = now()
+    name, seen_pid = None, None
+    while now() - t0 < max_seconds:
+        e = session_entry(sid)
+        if e:
+            name = e.get("name") or name
+            seen_pid = e.get("pid") or seen_pid
+        if seen_pid and not pid_alive(seen_pid):
+            return 0                               # the session is gone
+        if name and name not in targets(cfg):
+            return 0                               # not a hand-off target: cost nothing
+        if name:
+            got = claim(name, sid)
+            if got:
+                sys.stderr.write(wake_message(got) + "\n")
+                sys.stderr.flush()
+                with contextlib.suppress(Exception):
+                    flush(cfg, DevJock(cfg))       # post the acks now rather than at the daemon's next pass
+                return 2
+        elif now() - t0 > 120:
+            return 0                               # an unnamed session is never a target
+        sleep(WAIT_POLL)
+    return 0
+
+
+def hook_prompt(hook=None):
+    """UserPromptSubmit: deliver any hand-off still waiting for this session, and list its open ones."""
+    cfg = load_config()
+    hook = hook if hook is not None else _hook_input()
+    sid = str(hook.get("session_id") or "")
+    if not cfg or not sid:
+        return None
+    e = session_entry(sid) or {}
+    name = e.get("name")
+    if not name or name not in targets(cfg):
+        return None
+    got = claim(name, sid)
+    if got:
+        with contextlib.suppress(Exception):
+            flush(cfg, DevJock(cfg))
+    open_items = [(k, it) for k, it in read_state()["items"].items()
+                  if it.get("target") == name and it.get("state") in ("delivered", "acked") and not it.get("result")
+                  and k not in dict(got)]
+    lines = []
+    if got:
+        lines.append(wake_message(got))
+    if open_items:
+        lines.append("Open DevJock hand-offs for this session (already delivered; finish them and run `done`): "
+                     + "; ".join(f"[{k}] {short(it.get('text'), 80)}" for k, it in open_items))
+    if not lines:
+        return None
+    out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(lines)}}
+    print(json.dumps(out))
+    return out
+
+
+def done(key, result, cfg=None, dj=None):
+    cfg = cfg or load_config()
+    with locked_state() as st:
+        it = st["items"].get(key)
+        if not it or it.get("state") in ("seeded", "ignored", "received"):
+            raise SystemExit(f"{key} is not a hand-off delivered to a session (run `pending`)")
+        if it.get("state") == "done":
+            raise SystemExit(f"{key} is already done (result blog {it.get('result_blog_id')})")
+        it["result"] = result.strip()
+        it["result_queued_at"] = time.time()
+    with contextlib.suppress(Exception):
+        flush(cfg, dj or DevJock(cfg))
+    it = read_state()["items"][key]
+    return it
+
+
+# ------------------------------------------------------------------ setup, launchd
+def plist_path(label=LABEL):
+    return Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+
+
+def plist_xml(label, python, script, logdir, env_home=None):
+    env = ""
+    if env_home:
+        env = (f"<key>EnvironmentVariables</key><dict><key>DEVJOCK_LISTENER_HOME</key>"
+               f"<string>{html.escape(str(env_home))}</string></dict>")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{html.escape(label)}</string>
+<key>ProgramArguments</key><array><string>{html.escape(python)}</string><string>{html.escape(str(script))}</string><string>daemon</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>60</integer>
+<key>ProcessType</key><string>Background</string>
+{env}
+<key>StandardOutPath</key><string>{html.escape(str(logdir / 'daemon.out.log'))}</string>
+<key>StandardErrorPath</key><string>{html.escape(str(logdir / 'daemon.err.log'))}</string>
+</dict></plist>
+"""
+
+
+def install(label=LABEL, load=True):
+    cfg = load_config()
+    if not cfg or not cfg.get("handoff_task") or not cfg.get("default_session"):
+        raise SystemExit("run `setup` first (hand-off task and default session are required)")
+    if sys.platform != "darwin":
+        raise SystemExit("install uses launchd and runs on macOS only; on other systems run `daemon` yourself")
+    bin_dir = home() / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path(__file__).resolve(), bin_dir / "listener.py")   # survives plugin updates
+    lib = _plugin_lib()
+    if lib and lib != bin_dir:
+        shutil.copy2(lib / "authorize_devjock_api.py", bin_dir / "authorize_devjock_api.py")
+    p = plist_path(label)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    env_home = os.environ.get("DEVJOCK_LISTENER_HOME")
+    p.write_text(plist_xml(label, sys.executable, bin_dir / "listener.py", home(), env_home))
+    if load:
+        uid = os.getuid()
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
+        r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f"launchctl bootstrap failed: {r.stderr.strip()}")
+    log(f"installed {label}")
+    return p
+
+
+def uninstall(label=LABEL, purge=False):
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True)
+    p = plist_path(label)
+    existed = p.exists()
+    if existed:
+        p.unlink()
+    shutil.rmtree(home() / "bin", ignore_errors=True)
+    if purge:
+        shutil.rmtree(home(), ignore_errors=True)
+    else:
+        log(f"uninstalled {label}")
+    return existed
+
+
+def setup(a):
+    cfg = load_config() or dict(DEFAULTS)
+    cfg = {k: cfg.get(k, v) for k, v in DEFAULTS.items()}
+    if a.task:
+        if not re.fullmatch(r"\d+-\d+", a.task):
+            raise SystemExit("--task must look like 48-12345")
+        cfg["handoff_task"] = a.task
+        cfg["workspace_id"] = int(a.task.split("-")[0])
+    if a.default_session:
+        cfg["default_session"] = a.default_session
+    for s in a.session or []:
+        h, _, name = s.partition("=")
+        if not name:
+            raise SystemExit("--session takes handle=session-name")
+        cfg["sessions"][h.strip().lstrip("@")] = name.strip()
+    for h in a.handle or []:
+        if h.lstrip("@") not in cfg["my_handles"]:
+            cfg["my_handles"].append(h.lstrip("@"))
+    if a.poll:
+        cfg["poll_seconds"] = max(10, a.poll)
+    if a.start_missing:
+        cfg["start_missing"] = a.start_missing
+    if a.api_key_keychain_service:
+        cfg["auth"] = {"keychain_service": a.api_key_keychain_service}
+    save_json(home() / "config.json", cfg)
+    return cfg
+
+
+def status():
+    cfg = load_config()
+    st = read_state()
+    counts = {}
+    for it in st["items"].values():
+        counts[it.get("state")] = counts.get(it.get("state"), 0) + 1
+    seen = st.get("daemon_seen") or 0
+    loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True).returncode == 0
+    print(json.dumps({"config": cfg, "home": str(home()), "launchd_loaded": loaded,
+                      "daemon_last_pass_s_ago": int(time.time() - seen) if seen else None, "items": counts}, indent=1))
+
+
+def pending(session=None):
+    for k, it in sorted(read_state()["items"].items(), key=lambda kv: kv[1].get("received_at", 0)):
+        if it.get("state") in ("received", "delivered", "acked") and (not session or it.get("target") == session):
+            print(json.dumps({"key": k, "state": it.get("state"), "target": it.get("target"),
+                              "text": short(it.get("text"), 160)}))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("setup", help="write the per-user config")
+    s.add_argument("--task", help="the DevJock task hand-offs are posted on, e.g. 51-150")
+    s.add_argument("--default-session", help="Claude Code session name for TO-LOCAL with no @handle")
+    s.add_argument("--session", action="append", help="handle=session-name (repeatable)")
+    s.add_argument("--handle", action="append", help="a handle that means you (routes to the default session)")
+    s.add_argument("--poll", type=int)
+    s.add_argument("--start-missing", choices=["none", "terminal"])
+    s.add_argument("--api-key-keychain-service", help="use a DevJock API key from this keychain item, not OAuth")
+    i = sub.add_parser("install", help="install and start the launchd agent")
+    i.add_argument("--label", default=LABEL)
+    u = sub.add_parser("uninstall", help="stop and remove the launchd agent")
+    u.add_argument("--label", default=LABEL)
+    u.add_argument("--purge", action="store_true", help="also delete config and state")
+    sub.add_parser("status")
+    sub.add_parser("pending").add_argument("--session")
+    sub.add_parser("daemon")
+    sub.add_parser("poll-once")
+    d = sub.add_parser("done", help="report a hand-off finished: posts the FROM-LOCAL result")
+    d.add_argument("key")
+    d.add_argument("--result", required=True)
+    sn = sub.add_parser("send", help="post a TO-LOCAL blog on the hand-off task (testing)")
+    sn.add_argument("--to", help="@handle")
+    sn.add_argument("text")
+    sub.add_parser("hook-wait")
+    sub.add_parser("hook-prompt")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "hook-wait":
+        sys.exit(hook_wait())
+    if a.cmd == "hook-prompt":
+        with contextlib.suppress(Exception):
+            hook_prompt()
+        return
+    if a.cmd == "setup":
+        print(json.dumps(setup(a), indent=1))
+        return
+    if a.cmd == "status":
+        return status()
+    if a.cmd == "pending":
+        return pending(a.session)
+    if a.cmd == "uninstall":
+        print("removed" if uninstall(a.label, a.purge) else "was not installed")
+        return
+    cfg = load_config()
+    if not cfg or not cfg.get("handoff_task"):
+        raise SystemExit(f"no config at {home() / 'config.json'}; run `setup` first")
+    if a.cmd == "install":
+        print(f"installed {install(a.label)}")
+    elif a.cmd == "daemon":
+        daemon(cfg)
+    elif a.cmd == "poll-once":
+        daemon(cfg, once=True)
+        pending()
+    elif a.cmd == "done":
+        it = done(a.key, a.result, cfg)
+        print(f"{a.key}: {it.get('state')}" + (f", result blog {it.get('result_blog_id')}"
+                                                if it.get("result_blog_id") else ", result queued for the daemon"))
+    elif a.cmd == "send":
+        first = f"TO-LOCAL{' @' + a.to.lstrip('@') if a.to else ''}: {a.text}"
+        print(DevJock(cfg).post(cfg["handoff_task"], first, f"Hand-off to local Claude Code: {short(a.text, 150)}"))
+
+
+if __name__ == "__main__":
+    main()
