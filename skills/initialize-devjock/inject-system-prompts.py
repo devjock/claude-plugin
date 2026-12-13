@@ -139,19 +139,23 @@ def fetch_prompts(position, token, scope="platform", timeout=20):
     return items
 
 
-PERSONAL_CALL_TIMEOUT = 10  # personal prompts are an extra; they must not hold up the load
+# Personal prompts are an extra: every personal read together (both positions, both scope
+# spellings) gets this long, so they can never push the loader past the SessionStart hook's
+# timeout and take the platform prompts down with them.
+PERSONAL_BUDGET_SECONDS = 10
 
 
-def fetch_personal_prompts(position, token):
+def fetch_personal_prompts(position, token, budget):
     """The caller's own personal prompts at one position: (items, error).
 
-    Never raises. Any failure is "no personal prompts" plus a short reason for the
-    context file's header, so the platform prompts always load.
+    Never raises. Any failure, or the shared time budget running out, is "no personal
+    prompts" plus a short reason for the context file's header, so the platform prompts
+    always load.
     """
     err = None
     for scope in _PERSONAL_SCOPES:
         try:
-            return fetch_prompts(position, token, scope=scope, timeout=PERSONAL_CALL_TIMEOUT), None
+            return fetch_prompts(position, token, scope=scope, timeout=budget.timeout()), None
         except urllib.error.HTTPError as e:
             err = f"HTTP {e.code}"
             if e.code != 400:
@@ -359,7 +363,7 @@ class _Budget:
     def timeout(self):
         left = self.deadline - time.monotonic()
         if left <= 0.5:
-            raise TimeoutError("working-context time budget used up")
+            raise TimeoutError("time budget used up")
         return min(CONTEXT_CALL_TIMEOUT, left)
 
 
@@ -574,8 +578,9 @@ def main(argv=None):
 
     # The caller's own personal prompts (task 48-42352). Read after the platform ones
     # and outside their try block: a failure here is logged in the header, nothing more.
-    personal, personal_err = fetch_personal_prompts("preamble", token)
-    personal_post, personal_post_err = fetch_personal_prompts("postscript", token)
+    personal_budget = _Budget(PERSONAL_BUDGET_SECONDS)
+    personal, personal_err = fetch_personal_prompts("preamble", token, personal_budget)
+    personal_post, personal_post_err = fetch_personal_prompts("postscript", token, personal_budget)
 
     registry_md, n_skills, n_agents = emit_registry(templates, token)
 
