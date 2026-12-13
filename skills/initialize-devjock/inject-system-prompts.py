@@ -14,9 +14,11 @@ reads at boot.
 2. The cloud skill and agent registry: name, description and id of every active
    platform agent template, so the session knows what it can invoke.
 3. The session's working context (task 48-41483): when the session's name follows
-   devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name}, links to that task, its
-   latest HANDOFF blog post, its agent sessions, memories and files; and, for any
-   session, the other Claude Code sessions running on this machine. Pointers only.
+   devjock_{task_id}_{name} (e.g. devjock_51-150_notifications-iris), links to that
+   task, its latest HANDOFF blog post, its agent sessions, memories and files; and,
+   for any session, the other Claude Code sessions running on this machine. Pointers
+   only. The older long form, devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name},
+   still parses and loads the same task.
 4. The session instructions, prompt 776, appended last.
 
 The file is written per session, to {data dir}/context/{session id}.md, so two sessions
@@ -239,7 +241,13 @@ def emit_registry(templates, token):
 
 
 # ---------- (3) the session's working context (task 48-41483) ----------
-SESSION_NAME_RE = re.compile(r"^devjock_(\d+-\d+)_(\d{4}-\d{2}-\d{2})_([a-z0-9-]+)_(.+)$")
+# The standard session name: devjock_{task_id}_{name}. The name is one short lowercase
+# handle or role-handle; letters, digits, hyphens and dots (notifications-iris, ea.iris).
+SESSION_NAME_FORMAT = "devjock_{task_id}_{name}"
+SESSION_NAME_RE = re.compile(r"^devjock_(\d+-\d+)_(.+)$")
+# The long form used before 1.8.0: devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name}.
+# Sessions that still carry it keep working; nothing new is given this form.
+LEGACY_SESSION_NAME_RE = re.compile(r"^devjock_(\d+-\d+)_(\d{4}-\d{2}-\d{2})_([a-z0-9-]+)_(.+)$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CONTEXT_BUDGET_SECONDS = 30   # all working-context reads together
 CONTEXT_CALL_TIMEOUT = 10     # any one of them
@@ -337,9 +345,25 @@ def session_name(session_id, transcript_path=None, registry=None):
 
 
 def parse_session_name(name):
-    """(task_id, date, agent_type, task_name) for a DevJock session name, else None."""
-    m = SESSION_NAME_RE.match(name or "")
-    return m.groups() if m else None
+    """The parts of a DevJock session name, else None.
+
+    Returns a dict: task_id, name, legacy, date, agent_type. For the standard form,
+    devjock_{task_id}_{name}, legacy is False and date and agent_type are None. For the
+    older long form, devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name}, legacy is
+    True, name is the task-name and date and agent_type are filled. A standard name has
+    no underscore in it, so a name that merely starts with a date
+    (devjock_51-150_2026-12-12-review) is not mistaken for the long form."""
+    name = (name or "").strip()
+    m = LEGACY_SESSION_NAME_RE.match(name)
+    if m:
+        task_id, date, agent_type, task_name = m.groups()
+        return {"task_id": task_id, "name": task_name, "legacy": True,
+                "date": date, "agent_type": agent_type}
+    m = SESSION_NAME_RE.match(name)
+    if m:
+        return {"task_id": m.group(1), "name": m.group(2), "legacy": False,
+                "date": None, "agent_type": None}
+    return None
 
 
 def _as_list(value):
@@ -482,8 +506,13 @@ def working_context(session_id, transcript_path, token, templates, include_task=
     name = session_name(session_id, transcript_path, registry) if session_id else None
     parsed = parse_session_name(name) if include_task else None
     if parsed:
-        task_id, _date, agent_type, _slug = parsed
-        out += [f"Session `{name}`: task {task_id}, working as {agent_type}.", ""]
+        task_id = parsed["task_id"]
+        # The standard name carries no agent type; the name itself says who is working.
+        role = parsed["agent_type"] or parsed["name"]
+        out += [f"Session `{name}`: task {task_id}, working as {role}.", ""]
+        if parsed["legacy"]:
+            out += [f"(This name is in the older long form, which still works. New sessions "
+                    f"are named `{SESSION_NAME_FORMAT}`.)", ""]
         out += _task_sections(task_id, token, templates, _Budget(CONTEXT_BUDGET_SECONDS))
     elif not include_task:
         out += ["No task context: this session's id or the plugin data folder was not available, "
@@ -491,7 +520,7 @@ def working_context(session_id, transcript_path, token, templates, include_task=
     else:
         out += [f"This session's name ({name!r}) is not a DevJock task session name, so no task "
                 "context was loaded. To tie the session to a task, `/rename` it to "
-                "`devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name}` and run "
+                f"`{SESSION_NAME_FORMAT}` (for example `devjock_51-150_notifications-iris`) and run "
                 "/devjock:initialize-devjock again.", ""]
     others = _other_sessions_lines(session_id, registry)
     out += _section("Other Claude Code sessions on this machine", lambda: others)
