@@ -244,10 +244,15 @@ def emit_registry(templates, token):
 # The standard session name: devjock_{task_id}_{name}. The name is one short lowercase
 # handle or role-handle; letters, digits, hyphens and dots (notifications-iris, ea.iris).
 SESSION_NAME_FORMAT = "devjock_{task_id}_{name}"
-SESSION_NAME_RE = re.compile(r"^devjock_(\d+-\d+)_(.+)$")
+# The parser also accepts the short prefix dj_ in place of devjock_ (dj_51-520_local-infra.lindy);
+# both load the same task context. SESSION_NAME_FORMAT, the form the loader recommends, is unchanged.
+SESSION_NAME_PREFIXES = ("devjock", "dj")
+_PREFIX = "(?:" + "|".join(SESSION_NAME_PREFIXES) + ")"
+SESSION_NAME_RE = re.compile(r"^" + _PREFIX + r"_(\d+-\d+)_(.+)$")
 # The long form used before 1.8.0: devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name}.
 # Sessions that still carry it keep working; nothing new is given this form.
-LEGACY_SESSION_NAME_RE = re.compile(r"^devjock_(\d+-\d+)_(\d{4}-\d{2}-\d{2})_([a-z0-9-]+)_(.+)$")
+LEGACY_SESSION_NAME_RE = re.compile(
+    r"^" + _PREFIX + r"_(\d+-\d+)_(\d{4}-\d{2}-\d{2})_([a-z0-9-]+)_(.+)$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CONTEXT_BUDGET_SECONDS = 30   # all working-context reads together
 CONTEXT_CALL_TIMEOUT = 10     # any one of them
@@ -352,7 +357,8 @@ def parse_session_name(name):
     older long form, devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name}, legacy is
     True, name is the task-name and date and agent_type are filled. A standard name has
     no underscore in it, so a name that merely starts with a date
-    (devjock_51-150_2026-12-12-review) is not mistaken for the long form."""
+    (devjock_51-150_2026-12-12-review) is not mistaken for the long form. Either form may
+    start with dj_ instead of devjock_; the result is the same."""
     name = (name or "").strip()
     m = LEGACY_SESSION_NAME_RE.match(name)
     if m:

@@ -53,6 +53,40 @@ class ParseSessionName(unittest.TestCase):
                      "devjock_ea_mcp_prod"):
             self.assertIsNone(parse(name), name)
 
+    def test_dj_prefix_standard_form(self):
+        self.assertEqual(parse("dj_51-150_notifications-iris"),
+                         {"task_id": "51-150", "name": "notifications-iris", "legacy": False,
+                          "date": None, "agent_type": None})
+
+    def test_dj_prefix_handle_with_dots_and_hyphens(self):
+        self.assertEqual(parse("dj_51-520_local-infra.lindy"),
+                         {"task_id": "51-520", "name": "local-infra.lindy", "legacy": False,
+                          "date": None, "agent_type": None})
+
+    def test_dj_prefix_parses_the_same_as_devjock_prefix(self):
+        for rest in ("51-520_local-infra.lindy", "51-150_ea.iris-local-2", "51-150_2026-12-12-review",
+                     "48-42257_2026-12-12_maintainer_notifications-maintainer",
+                     "48-12234_2026-10-11_software-engineer_fix_login_redirect"):
+            self.assertIsNotNone(parse("dj_" + rest), rest)
+            self.assertEqual(parse("dj_" + rest), parse("devjock_" + rest), rest)
+
+    def test_dj_prefix_legacy_long_form(self):
+        self.assertEqual(parse("dj_48-42257_2026-12-12_maintainer_notifications-maintainer"),
+                         {"task_id": "48-42257", "name": "notifications-maintainer", "legacy": True,
+                          "date": "2026-12-12", "agent_type": "maintainer"})
+
+    def test_dj_prefix_surrounding_whitespace_is_ignored(self):
+        self.assertEqual(parse(" dj_51-520_local-infra.lindy\n")["task_id"], "51-520")
+
+    def test_dj_prefix_names_that_do_not_match(self):
+        for name in ("dj_ea_mcp_prod", "dj_51-520", "dj_51-520_", "dj_local-infra.lindy",
+                     "dj_51_local-infra.lindy", "DJ_51-520_local-infra.lindy",
+                     "Dj_51-520_local-infra.lindy", "my-dj_51-520_local-infra.lindy",
+                     "adj_51-520_local-infra.lindy", "dj-51-520_local-infra.lindy",
+                     "dj51-520_local-infra.lindy", "djx_51-520_local-infra.lindy",
+                     "devjockdj_51-520_local-infra.lindy", "dj_devjock_51-520_local-infra.lindy"):
+            self.assertIsNone(parse(name), name)
+
     def test_documented_format(self):
         self.assertEqual(loader.SESSION_NAME_FORMAT, "devjock_{task_id}_{name}")
 
