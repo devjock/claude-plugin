@@ -2,7 +2,7 @@
 
 Connect Claude to your DevJock workspace — your tasks, memories, assistants and skills — through a secure DevJock sign-in. Nothing to install on your computer: no terminal, no Node.js, no Python.
 
-When you say "Initialize DevJock", Claude loads your DevJock system prompts and the list of DevJock cloud skills and agents. In the **Code** tab (and in Claude Code) a small bundled script fetches them in one go before Claude reads anything. In the Cowork and Chat tabs, which have no shell, Claude fetches them one by one through the connector.
+When you say "Initialize DevJock", Claude loads your DevJock system prompts, your own personal prompts (the ones you created with personal scope, as preamble or postscript; only you receive them) and the list of DevJock cloud skills and agents. In the **Code** tab (and in Claude Code) a small bundled script fetches them in one go before Claude reads anything. In the Cowork and Chat tabs, which have no shell, Claude fetches them one by one through the connector.
 
 ## What you need
 

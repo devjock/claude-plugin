@@ -7,6 +7,10 @@ reads at boot.
    preamble, then every one at postscript. The server returns only the prompts
    the caller's role may read (required_role_id, task 48-41401), so this script
    never decides who gets what. Sorted by sort_order, then id, as the CWO does.
+   After the platform prompts of each position come the caller's own PERSONAL
+   prompts at that position (task 48-42352): a personal prompt belongs to its
+   creator and the server returns it to nobody else. A failed or empty personal
+   read never stops the platform prompts loading.
 2. The cloud skill and agent registry: name, description and id of every active
    platform agent template, so the session knows what it can invoke.
 3. The session's working context (task 48-41483): when the session's name follows
@@ -112,16 +116,50 @@ def _position(p):
     return _TYPE_POSITION.get(int(tid)) if str(tid or "").isdigit() else None
 
 
-def fetch_prompts(position, token):
-    """Platform prompts at one context_window_position that the caller may read."""
-    data = _get_json(f"{API}/prompts/list?scope=platform&context_window_position={position}"
-                     "&resolves=prompt&page_size=300", token)
+# A personal prompt's scope is spelled "user" by the server today and "personal" in the
+# product; both mean the same, in the request and in the rows that come back.
+_PERSONAL_SCOPES = ("user", "personal")
+_SCOPE_VALUES = {"platform": ("platform",), "user": _PERSONAL_SCOPES, "personal": _PERSONAL_SCOPES}
+
+
+def fetch_prompts(position, token, scope="platform", timeout=20):
+    """Active prompts of one scope at one context_window_position that the caller may read.
+
+    A platform row with no scope field is kept (old servers); a personal row must say so,
+    so that a server ignoring the scope filter can never pass other prompts off as personal.
+    """
+    data = _get_json(f"{API}/prompts/list?scope={scope}&context_window_position={position}"
+                     "&resolves=prompt&page_size=300", token, timeout=timeout)
+    default = "platform" if scope == "platform" else None
     items = [p for p in _first_list(data, "prompts")
              if p.get("active", True)
-             and p.get("scope", "platform") == "platform"
+             and p.get("scope", default) in _SCOPE_VALUES[scope]
              and _position(p) == position]
     items.sort(key=lambda p: (int(p.get("sort_order") or 0), int(p.get("id") or 0)))
     return items
+
+
+PERSONAL_CALL_TIMEOUT = 10  # personal prompts are an extra; they must not hold up the load
+
+
+def fetch_personal_prompts(position, token):
+    """The caller's own personal prompts at one position: (items, error).
+
+    Never raises. Any failure is "no personal prompts" plus a short reason for the
+    context file's header, so the platform prompts always load.
+    """
+    err = None
+    for scope in _PERSONAL_SCOPES:
+        try:
+            return fetch_prompts(position, token, scope=scope, timeout=PERSONAL_CALL_TIMEOUT), None
+        except urllib.error.HTTPError as e:
+            err = f"HTTP {e.code}"
+            if e.code != 400:
+                break  # 400 is "scope value not known to this server": try the other spelling
+        except Exception as e:  # noqa: BLE001
+            err = type(e).__name__
+            break
+    return [], err
 
 
 def emit_prompts(items, header):
@@ -534,6 +572,11 @@ def main(argv=None):
         print(f"*DevJock API error: {e} — system prompts NOT injected.*")
         return
 
+    # The caller's own personal prompts (task 48-42352). Read after the platform ones
+    # and outside their try block: a failure here is logged in the header, nothing more.
+    personal, personal_err = fetch_personal_prompts("preamble", token)
+    personal_post, personal_post_err = fetch_personal_prompts("postscript", token)
+
     registry_md, n_skills, n_agents = emit_registry(templates, token)
 
     # The session instructions (report template, ledger rule, self-check) live in
@@ -550,8 +593,13 @@ def main(argv=None):
         init_md = f"\n<!-- Session instructions (prompt {INIT_PROMPT_ID}) could not be fetched: {e} -->\n"
 
     header = (f"<!-- DevJock system prompts injected live: {len(platform)} system (preamble) "
-              f"+ {len(post)} postscript prompts + {n_skills} skills + {n_agents} agents "
-              f"(agent-templates registry). Order mirrors CWO. -->")
+              f"+ {len(post)} postscript prompts + {len(personal)} personal (preamble) "
+              f"+ {len(personal_post)} personal postscript prompts + {n_skills} skills "
+              f"+ {n_agents} agents (agent-templates registry). Order mirrors CWO. -->")
+    for position, err in (("preamble", personal_err), ("postscript", personal_post_err)):
+        if err:
+            header += (f"\n<!-- Personal {position} prompts could not be fetched ({err}); "
+                       "none loaded. Platform prompts are unaffected. -->")
     if DEVJOCK_ENV != "production":
         header += f"\n<!-- DEVJOCK_ENV={DEVJOCK_ENV}: loaded from {API} -->"
     if not platform:
@@ -573,15 +621,16 @@ def main(argv=None):
     working_md = working_context(args.session_id.strip().lower(), args.transcript or None,
                                  token, templates, include_task=per_session)
 
-    body = "\n".join([
-        header,
-        "",
-        working_md,
-        platform_md,
-        emit_prompts(post, "DevJock Platform Postscripts (live-injected, postscript)"),
-        registry_md,
-        init_md,
-    ])
+    # A personal section appears only when the caller has prompts for it, so a user
+    # with none gets the same file as before.
+    parts = [header, "", working_md, platform_md]
+    if personal:
+        parts.append(emit_prompts(personal, "Your personal prompts (live-injected, preamble)"))
+    parts.append(emit_prompts(post, "DevJock Platform Postscripts (live-injected, postscript)"))
+    if personal_post:
+        parts.append(emit_prompts(personal_post, "Your personal postscripts (live-injected, postscript)"))
+    parts += [registry_md, init_md]
+    body = "\n".join(parts)
 
     # --- Why we write a file instead of printing the bodies to stdout ---
     # The full system prompts is ~50k tokens. When a skill's `!`command`` inlines
