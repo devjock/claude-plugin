@@ -36,10 +36,10 @@ Restart Claude Code, then type `/mcp`, choose **devjock**, and pick **Authentica
 Name a Claude Code session after the DevJock task it works on, and DevJock loads that task's working context along with the system prompts:
 
 ```
-/rename devjock_48-12234_2026-10-11_software-engineer_fix-login-redirect
+/rename devjock_48-12234_fix-login-redirect
 ```
 
-The parts are `devjock`, the task id, the date, the agent type and a short task name, separated by underscores. After renaming, say "Initialize DevJock" once. From then on, every time the conversation is compacted, Claude gets back links to the task, its latest handoff post, its agent sessions, memories and files, and the other Claude Code sessions running on your computer. Each session keeps its own copy and loads only its own task; the list of other sessions shows just their names and how to message them.
+The pattern is `devjock_{task_id}_{name}`: `devjock`, the task id, and one short lowercase name (letters, digits, hyphens and dots, such as a worker's handle), separated by underscores. Sessions still named in the older long form, `devjock_{task_id}_{YYYY-MM-DD}_{agent-type}_{task-name}`, keep working and load the same task. After renaming, say "Initialize DevJock" once. From then on, every time the conversation is compacted, Claude gets back links to the task, its latest handoff post, its agent sessions, memories and files, and the other Claude Code sessions running on your computer. Each session keeps its own copy and loads only its own task; the list of other sessions shows just their names and how to message them.
 
 ## Checklists
 
