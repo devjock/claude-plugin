@@ -45,6 +45,21 @@ The pattern is `devjock_{task_id}_{name}`: `devjock`, the task id, and one short
 
 Ask Claude to "make me a checklist" or "check off item 4" and the **checklist-manager** skill keeps an ordered, checkable list as a DevJock memory. Python edits the list, never the model, so item text cannot be rewritten by accident. Works in Claude Code and the Code tab on macOS and Windows.
 
+## Local partner listener (cloud hand-offs to Claude Code)
+
+DevJock cloud heads can hand work to your Claude Code sessions. Say "set up the notifier" (the **notifier-setup**
+skill) and Claude asks for your hand-off task and the session that should get hand-offs, then installs a small
+background listener (macOS, a launchd agent). A blog on that task starting `TO-LOCAL:` (or `TO-LOCAL @handle:` for
+a named session) reaches the session once and wakes it, a `FROM-LOCAL: Got it` blog is posted, and the session's
+result follows as a `FROM-LOCAL:` blog. Nothing on your computer talks to Slack or any other messaging service.
+"Uninstall the notifier" removes it.
+
+The text of a hand-off drives a local Claude Code session, so only posts written by an allowed sender (you, by
+default) are accepted; everyone else's are ignored. A post by a DevJock cloud agent acting for you carries
+your user id, so the boundary is you and every DevJock agent that runs as you, including one prompt-injected by an
+email or web page it read. Do not point the listener at a session running with bypass permissions. The listener's hooks ship to every plugin user but do nothing
+(exit at once, no files, no network) until you set the listener up, and nothing at all on Windows.
+
 ## Using the Chat tab
 
 The Chat tab loads the plugin's "Initialize DevJock" skill, but not the plugin's own connector. Add DevJock as a **connector** once and the skill works there too:
