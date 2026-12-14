@@ -50,6 +50,12 @@ Do not point the listener at a Claude Code session running with bypass permissio
 5. Optional check: `python3 L send "reply pong with the done command"` posts a test hand-off to the default
    session. On a `--shared` task a hand-off with no handle is ignored, so add `--to <one of your handles>`. Only do this if the user agrees: on a shared hand-off task, other people read it too.
 
+## FYI hand-offs
+
+A hand-off whose text starts with `FYI:` (`TO-LOCAL @handle: FYI: ...`) is told to the session once and nothing is
+posted back: no "Got it", no result, no "not delivered" notice. Use it for things the session should pass on to the
+person. A sender that relays its own FROM-LOCAL answers must use FYI, or the answers echo back as new hand-offs.
+
 ## More than one hand-off task
 
 `python3 L setup --also-task <task>=<session-name>` adds another task to watch. A `TO-LOCAL:` with no handle on that

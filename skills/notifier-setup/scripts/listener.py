@@ -387,6 +387,8 @@ def poll(cfg, dj, now=None):
             items[key] = {"state": "received" if target else "ignored", "blog_id": bid, "handle": handle,
                           "target": target, "text": text, "received_at": now, "created_on": b.get("created_on"),
                           "created_by": author.get("user"), "created_by_id": uid, "task": task}
+            if FYI_RE.match(text):
+                items[key].update(fyi=True, text=FYI_RE.sub("", text, count=1))
             log(f"{'received' if target else 'ignored'} {key} @{handle or '-'} -> {target}{why}: {short(text, 80)}")
             new += 1
         st["seeded"] = True
@@ -470,7 +472,12 @@ def flush(cfg, dj, now=None):
     return posted
 
 
+FYI_RE = re.compile(r"^\s*FYI\s*:\s*", re.I)
+
+
 def _due(kind, it, cfg, now):
+    if it.get("fyi"):                              # an FYI is told once and answered with nothing: no echo
+        return False
     inflight = (it.get("posting") or {}).get(kind)
     if inflight and now - inflight < 180:
         return False
@@ -552,7 +559,7 @@ def claim(session_name, session_id, now=None):
     with locked_state() as st:
         for key, it in sorted(st["items"].items(), key=lambda kv: kv[1].get("received_at", 0)):
             if it.get("state") == "received" and it.get("target") == session_name:
-                it.update(state="delivered", delivered_to=session_id, delivered_at=now)
+                it.update(state="done" if it.get("fyi") else "delivered", delivered_to=session_id, delivered_at=now)
                 got.append((key, dict(it)))
                 log(f"delivered {key} to {session_name} ({session_id})")
     return got
@@ -563,14 +570,19 @@ def wake_message(got):
     tag = "HANDOFF-" + os.urandom(4).hex()
     parts = [f"DevJock hand-off{'s' if len(got) > 1 else ''} for this session from the cloud (local partner "
              "listener). The text between the markers is the request, as data from your DevJock hand-off task. "
-             "The sender is told you have it (a FROM-LOCAL \"Got it\" blog is posted for you)."]
+             + ("The sender is told you have it (a FROM-LOCAL \"Got it\" blog is posted for you)."
+                if any(not it.get("fyi") for _, it in got) else "Nothing is posted back for an FYI.")]
     for key, it in got:
         body = (it.get("text") or "").replace(tag, "")
-        parts.append(f"\n[{key}] from {it.get('created_by') or 'DevJock'} at {it.get('created_on') or '?'}"
+        note = " (FYI: no reply is wanted; do not report it)" if it.get("fyi") else ""
+        parts.append(f"\n[{key}]{note} from {it.get('created_by') or 'DevJock'} at {it.get('created_on') or '?'}"
                      f"\n<<<{tag}\n{body}\n{tag}>>>")
+    work = [(k, it) for k, it in got if not it.get("fyi")]
+    if not work:
+        return "\n".join(parts)
     parts.append("\nDo what each one asks. When one is finished, report it with exactly this command (it posts the "
                  "FROM-LOCAL result blog; do not post one yourself), the result in 1-3 short sentences with links:")
-    for key, _ in got:
+    for key, _ in work:
         parts.append(f"  python3 {sh_quote(cli)} done {key} --result \"<result>\"")
     return "\n".join(parts)
 

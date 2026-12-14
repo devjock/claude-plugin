@@ -497,3 +497,31 @@ class TestExtraTasks(Base):
         new = self.add_on("51-150", "<p>TO-LOCAL: new</p>")
         L.poll(self.cfg, self.dj)
         self.assertEqual(self.items()[new]["state"], "received")
+
+
+class TestFyi(Base):
+    """An FYI hand-off is told once and answered with nothing, so a relay of it cannot echo back (2026-12-14)."""
+
+    def test_fyi_posts_nothing_and_has_no_done(self):
+        self.live("dj_main", "s1")
+        L.poll(self.cfg, self.dj)
+        k = self.dj.add("<p>TO-LOCAL: FYI: Nate sent a brief</p>")
+        L.poll(self.cfg, self.dj)
+        self.assertTrue(self.items()[k]["fyi"])
+        self.assertEqual(self.items()[k]["text"], "Nate sent a brief")
+        got = L.claim("dj_main", "s1")
+        msg = L.wake_message(got)
+        self.assertIn("Nate sent a brief", msg)
+        self.assertIn("no reply is wanted", msg)
+        self.assertNotIn("--result", msg)
+        self.assertNotIn("Got it", msg)
+        self.assertEqual(self.items()[k]["state"], "done")
+        L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
+        self.assertEqual(self.dj.posts, [])                    # no ack, no result, no notice
+
+    def test_undelivered_fyi_posts_no_notice(self):
+        L.poll(self.cfg, self.dj)
+        self.dj.add("<p>TO-LOCAL: FYI: x</p>")
+        L.poll(self.cfg, self.dj)
+        L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
+        self.assertEqual(self.dj.posts, [])
