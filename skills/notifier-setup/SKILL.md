@@ -23,6 +23,13 @@ with `python3`). It needs the user's DevJock sign-in: if any command says "not s
 - **Security: a hand-off's text drives a local session.** Only TO-LOCAL posts written by an allowed sender are
   accepted (`allowed_senders`, DevJock user ids; setup adds the signed-in user by default). Posts by anyone else are
   marked `ignored` and never reach a session. Add another sender only if you trust them to run work on this computer.
+
+**Who counts as a sender.** The check is on the blog post's author user id. A post written by a DevJock cloud
+agent acting for you carries your user id (verified 2026-12-13: blog 399361, written by agent blueprint a637, has
+created_by.userid of the task owner). So the boundary is you **and every DevJock agent that runs as you**, including
+one that was prompt-injected by an email or web page it processed. Only the author is checked, not a later editor.
+Do not point the listener at a Claude Code session running with bypass permissions.
+
 - **Shared task:** if other users listen on the same hand-off task, set it up with `--shared`; then only
   `TO-LOCAL @<one of your handles>:` is accepted, so two computers never run the same ask. A private task (the default)
   also accepts `TO-LOCAL:` with no handle.

@@ -352,3 +352,25 @@ class TestReviewFixes(Base):
         cfg = L.setup(a)
         self.assertEqual(cfg["allowed_senders"], [7, 42])
         self.assertTrue(cfg["shared_task"])
+
+    def test_allowlist_must_be_a_list(self):
+        self.assertFalse(L.sender_allowed({"allowed_senders": "78"}, 7))
+        self.assertFalse(L.sender_allowed({"allowed_senders": [7]}, None))
+        self.assertTrue(L.sender_allowed({"allowed_senders": ["7"]}, 7))
+
+    def test_non_dict_blog_item_is_skipped(self):
+        self.seed()
+        good = self.dj.add("<p>TO-LOCAL: b</p>")
+        self.dj.blogs.insert(0, "garbage")
+        self.dj.blogs.insert(0, None)
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[good]["state"], "received")
+
+    def test_my_user_id_reads_ensure_context(self):
+        # shape returned by the live API (checked 2026-12-13): {"context": {"user_id": 2359, ...}}
+        for reply, want in (({"context": {"user_id": 2359, "user_name": "x"}}, 2359), ({"user_id": "12"}, 12),
+                            ({"context": {}}, None), ("not json", None)):
+            with mock.patch.object(L.DevJock, "call", return_value=reply):
+                self.assertEqual(L.my_user_id(self.cfg), want)
+        with mock.patch.object(L.DevJock, "call", side_effect=L.DevJockError("down")):
+            self.assertIsNone(L.my_user_id(self.cfg))

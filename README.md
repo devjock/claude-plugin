@@ -55,7 +55,9 @@ result follows as a `FROM-LOCAL:` blog. Nothing on your computer talks to Slack 
 "Uninstall the notifier" removes it.
 
 The text of a hand-off drives a local Claude Code session, so only posts written by an allowed sender (you, by
-default) are accepted; everyone else's are ignored. The listener's hooks ship to every plugin user but do nothing
+default) are accepted; everyone else's are ignored. A post by a DevJock cloud agent acting for you carries
+your user id, so the boundary is you and every DevJock agent that runs as you, including one prompt-injected by an
+email or web page it read. Do not point the listener at a session running with bypass permissions. The listener's hooks ship to every plugin user but do nothing
 (exit at once, no files, no network) until you set the listener up, and nothing at all on Windows.
 
 ## Using the Chat tab

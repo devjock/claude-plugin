@@ -323,8 +323,11 @@ def route(cfg, handle, live=None):
 
 def sender_allowed(cfg, userid):
     """Only authors on the allowlist may drive a local session. An empty allowlist accepts nobody."""
+    allowed = cfg.get("allowed_senders")
+    if not isinstance(allowed, list):              # a hand-edited "78" must not mean users 7 and 8
+        return False
     try:
-        return int(userid) in {int(x) for x in cfg.get("allowed_senders") or []}
+        return int(userid) in {int(x) for x in allowed if not isinstance(x, bool)}
     except (TypeError, ValueError):
         return False
 
@@ -345,6 +348,8 @@ def poll(cfg, dj, now=None):
     with locked_state() as st:
         items = st["items"]
         for b in blogs:
+            if not isinstance(b, dict):                # one malformed item must not fail the whole pass
+                continue
             bid = str(b.get("blog_id") or b.get("id") or "")
             if not bid or f"blog:{bid}" in items:
                 continue
