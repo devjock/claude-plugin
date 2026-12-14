@@ -53,8 +53,8 @@ Do not point the listener at a Claude Code session running with bypass permissio
 ## Requirements
 
 macOS (launchd), Python 3, and a Claude Code version whose hooks support `asyncRewake` (the wake). If a wake is
-lost, the hand-off is not: the UserPromptSubmit hook re-offers every delivered, unfinished hand-off in full on each
-prompt for 24 hours, until the session runs `done` or `dismiss`. Hooks never call the network; the daemon posts the
+lost, the hand-off is not: the UserPromptSubmit hook re-offers a delivered, unfinished hand-off in full once on the next
+prompt, then as a one-line reminder on each prompt for up to 24 hours, until the session runs `done` or `dismiss`. Hooks never call the network; the daemon posts the
 acks, results and notices.
 
 ## Check

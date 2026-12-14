@@ -654,13 +654,29 @@ def hook_prompt(hook=None):
                                               key=lambda kv: kv[1].get("received_at", 0))
                   if it.get("target") == name and it.get("state") in ("delivered", "acked") and not it.get("result")
                   and k not in dict(got) and now - (it.get("delivered_at") or now) < REOFFER_HOURS * 3600]
+    # Full text once (recovers a lost wake), then a one-line reminder: never re-inject a large hand-off every prompt.
+    full, brief = [], []
+    if open_items:
+        with locked_state() as st:
+            for k, it in open_items:
+                cur = st["items"].get(k) or {}
+                if cur.get("reoffered"):
+                    brief.append((k, it))
+                else:
+                    cur["reoffered"] = now
+                    full.append((k, it))
+    cli = sh_quote(stable_cli())
     lines = []
     if got:
         lines.append(wake_message(got))
-    if open_items:
-        lines.append("Still open (delivered earlier, not finished; if you already did it run `done`, if it is "
-                     "not wanted run `" + f"python3 {sh_quote(stable_cli())} dismiss <key>" + "`):\n"
-                     + wake_message(open_items))
+    if full:
+        lines.append("Still open, delivered earlier and not finished. If you are already working on it, continue; "
+                     f"if you already did it, run `done`; if it is not wanted, run `python3 {cli} dismiss <key>`.\n"
+                     + wake_message(full))
+    if brief:
+        lines.append("Reminder, open DevJock hand-offs (if you are working on one, continue; finish with `done`, or "
+                     f"`python3 {cli} dismiss <key>`): "
+                     + "; ".join(f"[{k}] {short(it.get('text'), 80)}" for k, it in brief))
     if not lines:
         return None
     out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(lines)}}

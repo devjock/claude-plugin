@@ -233,6 +233,13 @@ class TestHooks(Base):
         self.assertIn("Still open", ctx2)
         self.assertIn("<<<", ctx2)                  # re-offered in full: a lost wake is recovered
         self.assertIn(f"done {k1}", ctx2)
+        with redirect_stdout(io.StringIO()), mock.patch.object(L, "DevJock", net):
+            out3 = L.hook_prompt({"session_id": "s1"})
+        ctx3 = out3["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Reminder", ctx3)             # full text once, then one line
+        self.assertNotIn("<<<", ctx3)
+        self.assertIn(f"[{k1}]", ctx3)
+        self.assertIn("continue", ctx3)
         L.flush(self.cfg, self.dj)
         self.assertEqual(self.items()[k1]["state"], "acked")
         L.dismiss(k1)
