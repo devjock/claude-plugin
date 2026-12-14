@@ -28,7 +28,8 @@ class FakeDJ:
                               "created_by": {"userid": 7, "user": "Cloud Head"} if author is None else author})
         return f"blog:{self.next_id}"
 
-    def handoff_blogs(self, task):
+    def handoff_blogs(self, task, since=None):
+        self.since = since
         return list(self.blogs)
 
     def post(self, task, text, summary):
@@ -200,6 +201,8 @@ class TestHooks(Base):
         self.assertEqual(code, 2)
         self.assertIn("summarize my day", err)
         self.assertIn(f"done {key} --result", err)
+        self.assertEqual(self.items()[key]["state"], "delivered")         # the hook posts nothing
+        L.flush(self.cfg, self.dj)                                          # the daemon's next pass acks
         self.assertEqual(self.items()[key]["state"], "acked")
         self.assertEqual(self.run_wait("s1", max_seconds=0.2)[0], 0)   # re-armed wait: no re-fire
 
@@ -220,13 +223,21 @@ class TestHooks(Base):
         L.poll(self.cfg, self.dj)
         k1 = self.dj.add("<p>TO-LOCAL: first</p>")
         L.poll(self.cfg, self.dj)
-        with redirect_stdout(io.StringIO()), mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+        net = mock.Mock(side_effect=AssertionError("a hook must not touch the network"))
+        with redirect_stdout(io.StringIO()), mock.patch.object(L, "DevJock", net):
             out = L.hook_prompt({"session_id": "s1"})
             self.assertIn("first", out["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(self.items()[k1]["state"], "delivered")          # the daemon posts the ack
             out2 = L.hook_prompt({"session_id": "s1"})
-        self.assertIn(f"Open DevJock hand-offs", out2["hookSpecificOutput"]["additionalContext"])
-        self.assertNotIn("<<<", out2["hookSpecificOutput"]["additionalContext"])   # reminder, not a re-delivery
+        ctx2 = out2["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Still open", ctx2)
+        self.assertIn("<<<", ctx2)                  # re-offered in full: a lost wake is recovered
+        self.assertIn(f"done {k1}", ctx2)
+        L.flush(self.cfg, self.dj)
         self.assertEqual(self.items()[k1]["state"], "acked")
+        L.dismiss(k1)
+        with redirect_stdout(io.StringIO()), mock.patch.object(L, "DevJock", net):
+            self.assertIsNone(L.hook_prompt({"session_id": "s1"}))       # dismissed: no more reminders
 
 
 class TestStartAndInstall(Base):
@@ -349,9 +360,20 @@ class TestReviewFixes(Base):
     def test_setup_flags(self):
         a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
                       api_key_keychain_service=None, allow_sender=[42], shared=True)
-        cfg = L.setup(a)
+        with mock.patch.object(L, "my_user_id", side_effect=AssertionError("not needed: allowlist set")):
+            cfg = L.setup(a)
         self.assertEqual(cfg["allowed_senders"], [7, 42])
         self.assertTrue(cfg["shared_task"])
+
+    def test_setup_adds_me_when_allowlist_empty(self):
+        self.cfg["allowed_senders"] = []
+        L.save_json(L.home() / "config.json", self.cfg)
+        a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
+                      api_key_keychain_service=None, allow_sender=None, shared=None)
+        with mock.patch.object(L, "my_user_id", return_value=2359):
+            cfg = L.setup(a)
+        self.assertEqual(cfg["allowed_senders"], [2359])
+        self.assertEqual(L.load_config()["allowed_senders"], [2359])
 
     def test_allowlist_must_be_a_list(self):
         self.assertFalse(L.sender_allowed({"allowed_senders": "78"}, 7))
@@ -374,3 +396,53 @@ class TestReviewFixes(Base):
                 self.assertEqual(L.my_user_id(self.cfg), want)
         with mock.patch.object(L.DevJock, "call", side_effect=L.DevJockError("down")):
             self.assertIsNone(L.my_user_id(self.cfg))
+
+
+class TestFollowups(Base):
+    """CodeRabbit on PR 18 and Sam's findings 4, 5, 8."""
+
+    def test_watermark_is_passed_and_advanced(self):
+        L.poll(self.cfg, self.dj)
+        self.assertIsNone(self.dj.since)
+        first = L.read_state()["last_ok_poll"]
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.dj.since, first)
+
+    def test_failed_poll_keeps_watermark(self):
+        L.poll(self.cfg, self.dj)
+        mark = L.read_state()["last_ok_poll"]
+        self.dj.handoff_blogs = mock.Mock(side_effect=L.DevJockError("down"))
+        with self.assertRaises(L.DevJockError):
+            L.poll(self.cfg, self.dj)
+        self.assertEqual(L.read_state()["last_ok_poll"], mark)
+
+    def test_real_handoff_blogs_paginates_from_watermark(self):
+        pages = {1: {"items": [{"blog_id": 1}], "has_more": True}, 2: {"items": [{"blog_id": 2}], "has_more": False}}
+        dj = L.DevJock.__new__(L.DevJock)
+        calls = []
+        dj.call = lambda tool, args: calls.append(args) or pages[args["page"]]
+        since = L.time.time() - 10 * 86400
+        got = dj.handoff_blogs("48-1", since=since)
+        self.assertEqual([b["blog_id"] for b in got], [1, 2])
+        self.assertEqual(calls[0]["date_from"], L.time.strftime("%Y-%m-%d", L.time.localtime(since - 86400)))
+
+    def test_wait_hook_does_not_touch_network(self):
+        self.live("dj_main", "s9")
+        L.poll(self.cfg, self.dj)
+        k = self.dj.add("<p>TO-LOCAL: wake</p>")
+        L.poll(self.cfg, self.dj)
+        net = mock.Mock(side_effect=AssertionError("a hook must not touch the network"))
+        with mock.patch.object(L, "DevJock", net), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            code = L._wait_loop(self.cfg, "s9", L.time.time, lambda s: None, 5)
+        self.assertEqual(code, 2)
+        self.assertIn("wake", err.getvalue())
+        self.assertEqual(self.items()[k]["state"], "delivered")
+
+    def test_reoffer_stops_after_window(self):
+        self.live("dj_main", "s1")
+        L.poll(self.cfg, self.dj)
+        k = self.dj.add("<p>TO-LOCAL: old</p>")
+        L.poll(self.cfg, self.dj)
+        L.claim("dj_main", "s1", now=L.time.time() - (L.REOFFER_HOURS + 1) * 3600)
+        with redirect_stdout(io.StringIO()):
+            self.assertIsNone(L.hook_prompt({"session_id": "s1"}))

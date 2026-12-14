@@ -232,11 +232,21 @@ class DevJock:
         except ValueError:
             return text
 
-    def handoff_blogs(self, task):
-        day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 2 * 86400))
-        r = self.call("list_blog_posts", {"task_id": task, "search_term": "TO-LOCAL", "date_from": day,
-                                          "resolves": "content", "page_size": 50})
-        return r.get("items", []) if isinstance(r, dict) else []
+    def handoff_blogs(self, task, since=None, max_pages=20):
+        """TO-LOCAL blog posts on the task since `since` (epoch of the last successful poll), minus one day of
+        overlap; two days back when there is no watermark. Every page is read; keys dedupe the overlap."""
+        start = (since - 86400) if since else (time.time() - 2 * 86400)
+        day = time.strftime("%Y-%m-%d", time.localtime(start))
+        out = []
+        for page in range(1, max_pages + 1):
+            r = self.call("list_blog_posts", {"task_id": task, "search_term": "TO-LOCAL", "date_from": day,
+                                              "resolves": "content", "page_size": 50, "page": page})
+            if not isinstance(r, dict):
+                break
+            out.extend(r.get("items") or [])
+            if not r.get("has_more"):
+                break
+        return out
 
     def post(self, task, text, summary):
         r = self.call("create_blog_post", {"task_id": task, "blog_post": text, "ai_summary": summary[:250]})
@@ -342,7 +352,7 @@ def poll(cfg, dj, now=None):
     """One check of the hand-off task. New TO-LOCAL blogs become `received` (or `ignored`). The first poll only
     marks what is already there as seen, so installing the listener never replays the backlog."""
     now = now or time.time()
-    blogs = dj.handoff_blogs(cfg["handoff_task"])
+    blogs = dj.handoff_blogs(cfg["handoff_task"], since=read_state().get("last_ok_poll"))
     live = live_sessions()
     new = 0
     with locked_state() as st:
@@ -373,13 +383,14 @@ def poll(cfg, dj, now=None):
             new += 1
         st["seeded"] = True
         st["daemon_seen"] = now
+        st["last_ok_poll"] = now                   # watermark: the next poll reads from here (minus overlap)
         prune(st, now)
     return new
 
 
 def prune(st, now, keep_days=14):
     old = [k for k, v in st["items"].items()
-           if v.get("state") in ("done", "ignored", "seeded") and now - v.get("received_at", now) > keep_days * 86400]
+           if v.get("state") in ("done", "ignored", "seeded", "dismissed") and now - v.get("received_at", now) > keep_days * 86400]
     for k in old:
         del st["items"][k]
 
@@ -602,13 +613,26 @@ def _wait_loop(cfg, sid, now, sleep, max_seconds):
             if got:
                 sys.stderr.write(wake_message(got) + "\n")
                 sys.stderr.flush()
-                with contextlib.suppress(Exception):
-                    flush(cfg, DevJock(cfg))       # post the acks now rather than at the daemon's next pass
-                return 2
+                return 2                           # the daemon posts the acks; no network inside a hook
         elif now() - t0 > 120:
             return 0                               # an unnamed session is never a target
         sleep(WAIT_POLL)
     return 0
+
+
+REOFFER_HOURS = 24
+
+
+def dismiss(key):
+    """Close a hand-off without a result (stops the reminders). Posts nothing."""
+    with locked_state() as st:
+        it = st["items"].get(key)
+        if not it:
+            raise SystemExit(f"no hand-off {key}")
+        if it.get("state") in ("received", "delivered", "acked"):
+            it.update(state="dismissed", dismissed_at=time.time())
+            log(f"dismissed {key}")
+        return dict(it)
 
 
 def hook_prompt(hook=None):
@@ -623,18 +647,20 @@ def hook_prompt(hook=None):
     if not name or name not in targets(cfg):
         return None
     got = claim(name, sid)
-    if got:
-        with contextlib.suppress(Exception):
-            flush(cfg, DevJock(cfg))
-    open_items = [(k, it) for k, it in read_state()["items"].items()
+    now = time.time()
+    # Re-offer in full anything delivered but not finished: an exit-2 wake can be lost (session closing, a client
+    # without asyncRewake), so the prompt hook repeats it until `done` or `dismiss`, for at most REOFFER_HOURS.
+    open_items = [(k, it) for k, it in sorted(read_state()["items"].items(),
+                                              key=lambda kv: kv[1].get("received_at", 0))
                   if it.get("target") == name and it.get("state") in ("delivered", "acked") and not it.get("result")
-                  and k not in dict(got)]
+                  and k not in dict(got) and now - (it.get("delivered_at") or now) < REOFFER_HOURS * 3600]
     lines = []
     if got:
         lines.append(wake_message(got))
     if open_items:
-        lines.append("Open DevJock hand-offs for this session (already delivered; finish them and run `done`): "
-                     + "; ".join(f"[{k}] {short(it.get('text'), 80)}" for k, it in open_items))
+        lines.append("Still open (delivered earlier, not finished; if you already did it run `done`, if it is "
+                     "not wanted run `" + f"python3 {sh_quote(stable_cli())} dismiss <key>" + "`):\n"
+                     + wake_message(open_items))
     if not lines:
         return None
     out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(lines)}}
@@ -703,7 +729,11 @@ def install(label=LABEL, load=True):
     if load:
         uid = os.getuid()
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
-        r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)], capture_output=True, text=True)
+        for attempt in range(6):                   # bootout is asynchronous: bootstrap can fail with EIO briefly
+            r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)], capture_output=True, text=True)
+            if not r.returncode:
+                break
+            time.sleep(1 + attempt)
         if r.returncode:
             raise SystemExit(f"launchctl bootstrap failed: {r.stderr.strip()}")
     log(f"installed {label}")
@@ -823,6 +853,7 @@ def main(argv=None):
     d = sub.add_parser("done", help="report a hand-off finished: posts the FROM-LOCAL result")
     d.add_argument("key")
     d.add_argument("--result", required=True)
+    sub.add_parser("dismiss", help="close a hand-off without a result (stops reminders)").add_argument("key")
     sn = sub.add_parser("send", help="post a TO-LOCAL blog on the hand-off task (testing)")
     sn.add_argument("--to", help="@handle")
     sn.add_argument("text")
@@ -851,6 +882,9 @@ def main(argv=None):
         return status()
     if a.cmd == "pending":
         return pending(a.session)
+    if a.cmd == "dismiss":
+        print(f"{a.key}: {dismiss(a.key).get('state')}")
+        return
     if a.cmd == "uninstall":
         print("removed" if uninstall(a.label, a.purge) else "was not installed")
         return

@@ -48,12 +48,19 @@ Do not point the listener at a Claude Code session running with bypass permissio
    it) and loads the launchd agent.
 4. Run `python3 L status` and report: the task, the sessions, `launchd_loaded`, and the last pass.
 5. Optional check: `python3 L send "reply pong with the done command"` posts a test hand-off to the default
-   session. Only do this if the user agrees: on a shared hand-off task, other people read it too.
+   session. On a `--shared` task a hand-off with no handle is ignored, so add `--to <one of your handles>`. Only do this if the user agrees: on a shared hand-off task, other people read it too.
+
+## Requirements
+
+macOS (launchd), Python 3, and a Claude Code version whose hooks support `asyncRewake` (the wake). If a wake is
+lost, the hand-off is not: the UserPromptSubmit hook re-offers every delivered, unfinished hand-off in full on each
+prompt for 24 hours, until the session runs `done` or `dismiss`. Hooks never call the network; the daemon posts the
+acks, results and notices.
 
 ## Check
 
 `python3 L status` (config, whether the agent is loaded, last pass, counts by state), `python3 L pending`
-(open hand-offs), and the log at `~/.devjock/listener/listener.log`.
+(open hand-offs), `python3 L dismiss <key>` (close one without a result), and the log at `~/.devjock/listener/listener.log`.
 
 ## Remove
 
