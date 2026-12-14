@@ -31,7 +31,10 @@ bin/ (the copy launchd runs), run/ (one lock per waiting session).
 """
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl                     # POSIX only; on Windows the hooks exit 0 (no listener there)
+except ImportError:
+    fcntl = None
 import html
 import json
 import os
@@ -54,6 +57,8 @@ DEFAULTS = {
     "default_session": None,         # Claude Code session name for TO-LOCAL with no @handle (or @<my handle>)
     "sessions": {},                  # {"handle": "session name"}
     "my_handles": [],                # handles that mean "me" (route to default_session)
+    "allowed_senders": [],           # DevJock user ids whose TO-LOCAL posts are accepted; any other author is ignored
+    "shared_task": False,            # True: other users listen on this task too, so a TO-LOCAL needs an @handle of mine
     "poll_seconds": 30,
     "undelivered_notice_minutes": 10,
     "start_missing": "none",         # "none" | "terminal": open ONE Terminal window running the target session
@@ -306,17 +311,22 @@ def targets(cfg):
 def route(cfg, handle, live=None):
     """The session name a hand-off goes to, or None when @handle is not one of this user's sessions."""
     if not handle:
-        return cfg.get("default_session")
+        return None if cfg.get("shared_task") else cfg.get("default_session")
     h = handle.lower()
     for k, v in (cfg.get("sessions") or {}).items():
         if k.lower().lstrip("@") == h:
             return v
     if h in [x.lower().lstrip("@") for x in cfg.get("my_handles") or []]:
         return cfg.get("default_session")
-    for name in (live or {}):
-        if name.lower() == h or name.lower().endswith("_" + h):
-            return name
     return None
+
+
+def sender_allowed(cfg, userid):
+    """Only authors on the allowlist may drive a local session. An empty allowlist accepts nobody."""
+    try:
+        return int(userid) in {int(x) for x in cfg.get("allowed_senders") or []}
+    except (TypeError, ValueError):
+        return False
 
 
 def short(text, n=90):
@@ -346,11 +356,15 @@ def poll(cfg, dj, now=None):
             if not st["seeded"]:
                 items[key] = {"state": "seeded", "received_at": now}
                 continue
-            target = route(cfg, handle, live)
+            author = b.get("created_by") if isinstance(b.get("created_by"), dict) else {}
+            uid = author.get("userid")
+            allowed = sender_allowed(cfg, uid)
+            target = route(cfg, handle, live) if allowed else None
+            why = "" if target else (" (sender not allowed)" if not allowed else " (not addressed to me)")
             items[key] = {"state": "received" if target else "ignored", "blog_id": bid, "handle": handle,
-                          "target": target, "text": text, "received_at": now,
-                          "created_on": b.get("created_on"), "created_by": (b.get("created_by") or {}).get("user")}
-            log(f"{'received' if target else 'ignored'} {key} @{handle or '-'} -> {target}: {short(text, 80)}")
+                          "target": target, "text": text, "received_at": now, "created_on": b.get("created_on"),
+                          "created_by": author.get("user"), "created_by_id": uid}
+            log(f"{'received' if target else 'ignored'} {key} @{handle or '-'} -> {target}{why}: {short(text, 80)}")
             new += 1
         st["seeded"] = True
         st["daemon_seen"] = now
@@ -705,6 +719,16 @@ def uninstall(label=LABEL, purge=False):
     return existed
 
 
+def my_user_id(cfg):
+    """The signed-in DevJock user's id, or None."""
+    with contextlib.suppress(Exception):
+        r = DevJock(cfg).call("ensure_context", {})
+        if isinstance(r, dict):
+            ctx = r.get("context") if isinstance(r.get("context"), dict) else r
+            return int(ctx.get("user_id")) if ctx.get("user_id") else None
+    return None
+
+
 def setup(a):
     cfg = load_config() or dict(DEFAULTS)
     cfg = {k: cfg.get(k, v) for k, v in DEFAULTS.items()}
@@ -729,6 +753,20 @@ def setup(a):
         cfg["start_missing"] = a.start_missing
     if a.api_key_keychain_service:
         cfg["auth"] = {"keychain_service": a.api_key_keychain_service}
+    if a.shared is not None:
+        cfg["shared_task"] = a.shared
+    for u in a.allow_sender or []:
+        if u not in cfg["allowed_senders"]:
+            cfg["allowed_senders"].append(u)
+    if not cfg["allowed_senders"] and getattr(a, "resolve_me", True):
+        me = my_user_id(cfg)
+        if me:
+            cfg["allowed_senders"].append(me)
+    if not cfg["allowed_senders"]:
+        print("warning: no allowed senders; every hand-off will be ignored. Use --allow-sender <user id>.",
+              file=sys.stderr)
+    if cfg["shared_task"] and not (cfg["my_handles"] or cfg["sessions"]):
+        print("warning: shared task with no handles; every hand-off will be ignored. Add --handle.", file=sys.stderr)
     save_json(home() / "config.json", cfg)
     return cfg
 
@@ -760,6 +798,11 @@ def main(argv=None):
     s.add_argument("--default-session", help="Claude Code session name for TO-LOCAL with no @handle")
     s.add_argument("--session", action="append", help="handle=session-name (repeatable)")
     s.add_argument("--handle", action="append", help="a handle that means you (routes to the default session)")
+    s.add_argument("--allow-sender", action="append", type=int,
+                   help="DevJock user id whose TO-LOCAL posts are accepted (repeatable; default: you)")
+    s.add_argument("--shared", dest="shared", action="store_true", default=None,
+                   help="other users listen on this task: accept only TO-LOCAL @<one of my handles>")
+    s.add_argument("--private", dest="shared", action="store_false", help="only you listen on this task")
     s.add_argument("--poll", type=int)
     s.add_argument("--start-missing", choices=["none", "terminal"])
     s.add_argument("--api-key-keychain-service", help="use a DevJock API key from this keychain item, not OAuth")
@@ -783,8 +826,16 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if a.cmd == "hook-wait":
-        sys.exit(hook_wait())
+        if fcntl is None:
+            sys.exit(0)
+        try:
+            code = hook_wait()
+        except Exception:                          # a hook must never fail the session
+            code = 0
+        sys.exit(code)
     if a.cmd == "hook-prompt":
+        if fcntl is None:
+            return
         with contextlib.suppress(Exception):
             hook_prompt()
         return
@@ -818,4 +869,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if fcntl is None and len(sys.argv) > 1 and sys.argv[1].startswith("hook-"):
+        sys.exit(0)                                # hooks are installed for every user; no-op off POSIX
     main()

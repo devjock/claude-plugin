@@ -54,6 +54,10 @@ a named session) reaches the session once and wakes it, a `FROM-LOCAL: Got it` b
 result follows as a `FROM-LOCAL:` blog. Nothing on your computer talks to Slack or any other messaging service.
 "Uninstall the notifier" removes it.
 
+The text of a hand-off drives a local Claude Code session, so only posts written by an allowed sender (you, by
+default) are accepted; everyone else's are ignored. The listener's hooks ship to every plugin user but do nothing
+(exit at once, no files, no network) until you set the listener up, and nothing at all on Windows.
+
 ## Using the Chat tab
 
 The Chat tab loads the plugin's "Initialize DevJock" skill, but not the plugin's own connector. Add DevJock as a **connector** once and the skill works there too:

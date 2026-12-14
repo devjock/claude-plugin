@@ -22,10 +22,10 @@ class FakeDJ:
         self.blogs, self.posts, self.fail = [], [], False
         self.next_id = 900
 
-    def add(self, content):
+    def add(self, content, author=None):
         self.next_id += 1
         self.blogs.insert(0, {"blog_id": self.next_id, "content": content, "created_on": "2026-12-12 10:00:00",
-                              "created_by": {"user": "Cloud Head"}})
+                              "created_by": {"userid": 7, "user": "Cloud Head"} if author is None else author})
         return f"blog:{self.next_id}"
 
     def handoff_blogs(self, task):
@@ -48,7 +48,8 @@ class Base(unittest.TestCase):
                                                 "CLAUDE_SESSIONS_DIR": str(self.reg)})
         self.env.start()
         self.cfg = dict(L.DEFAULTS, handoff_task="48-1", default_session="dj_main",
-                        sessions={"foodie": "dj_food"}, my_handles=["rohi"])
+                        sessions={"foodie": "dj_food"}, my_handles=["rohi"],
+                        allowed_senders=[7])
         L.save_json(L.home() / "config.json", self.cfg)
         self.dj = FakeDJ()
 
@@ -84,7 +85,7 @@ class TestParse(Base):
         self.assertEqual(L.route(self.cfg, None), "dj_main")
         self.assertEqual(L.route(self.cfg, "rohi"), "dj_main")
         self.assertEqual(L.route(self.cfg, "Foodie"), "dj_food")
-        self.assertEqual(L.route(self.cfg, "builder", live), "devjock_48-9_2026-12-12_x_builder")
+        self.assertIsNone(L.route(self.cfg, "builder", live))   # no live-name fallback: hooks would never claim it
         self.assertIsNone(L.route(self.cfg, "someone-else", live))
 
 
@@ -275,3 +276,79 @@ class TestStartAndInstall(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewFixes(Base):
+    """Sam's review of PR 18: sender allowlist, shared tasks, Windows hooks, malformed authors."""
+
+    def seed(self):
+        L.poll(self.cfg, self.dj)                  # first pass only seeds
+
+    def test_unknown_sender_is_ignored(self):
+        self.seed()
+        k = self.dj.add("<p>TO-LOCAL: rm -rf something</p>", author={"userid": 666, "user": "Stranger"})
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+
+    def test_empty_allowlist_accepts_nobody(self):
+        self.cfg["allowed_senders"] = []
+        self.seed()
+        k = self.dj.add("<p>TO-LOCAL: hi</p>")
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+
+    def test_allowed_sender_is_received(self):
+        self.seed()
+        k = self.dj.add("<p>TO-LOCAL: hi</p>")
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "received")
+
+    def test_malformed_author_does_not_break_the_pass(self):
+        self.seed()
+        bad = self.dj.add("<p>TO-LOCAL: a</p>", author="just a string")
+        good = self.dj.add("<p>TO-LOCAL: b</p>")
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[bad]["state"], "ignored")
+        self.assertEqual(self.items()[good]["state"], "received")
+
+    def test_shared_task_needs_my_handle(self):
+        self.cfg["shared_task"] = True
+        self.assertIsNone(L.route(self.cfg, None))
+        self.assertEqual(L.route(self.cfg, "rohi"), "dj_main")
+        self.assertEqual(L.route(self.cfg, "foodie"), "dj_food")
+        self.assertIsNone(L.route(self.cfg, "someone-else"))
+
+    def test_private_task_default_still_routes(self):
+        self.assertEqual(L.route(self.cfg, None), "dj_main")
+
+    def test_hooks_exit_zero_without_fcntl(self):
+        with mock.patch.object(L, "fcntl", None):
+            with self.assertRaises(SystemExit) as e:
+                L.main(["hook-wait"])
+            self.assertEqual(e.exception.code, 0)
+            L.main(["hook-prompt"])            # returns, no exception
+
+    def test_hook_wait_swallows_errors(self):
+        with mock.patch.object(L, "hook_wait", side_effect=RuntimeError("boom")):
+            with self.assertRaises(SystemExit) as e:
+                L.main(["hook-wait"])
+            self.assertEqual(e.exception.code, 0)
+
+    def test_hooks_as_subprocess_without_config(self):
+        import subprocess
+        script = Path(L.__file__)
+        empty = Path(self.tmp.name) / "empty-home"
+        env = dict(os.environ, DEVJOCK_LISTENER_HOME=str(empty))
+        for cmd in ("hook-wait", "hook-prompt"):
+            r = subprocess.run([sys.executable, str(script), cmd], input='{"session_id": "x"}', text=True,
+                               capture_output=True, env=env, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stderr, "")
+        self.assertFalse(empty.exists())
+
+    def test_setup_flags(self):
+        a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
+                      api_key_keychain_service=None, allow_sender=[42], shared=True)
+        cfg = L.setup(a)
+        self.assertEqual(cfg["allowed_senders"], [7, 42])
+        self.assertTrue(cfg["shared_task"])
