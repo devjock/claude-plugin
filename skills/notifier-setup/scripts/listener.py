@@ -56,6 +56,7 @@ DEFAULTS = {
     "handoff_task": None,            # e.g. "51-150"; required
     "default_session": None,         # Claude Code session name for TO-LOCAL with no @handle (or @<my handle>)
     "sessions": {},                  # {"handle": "session name"}
+    "extra_tasks": {},               # {"51-150": "session name"}: more hand-off tasks, each with its own default session
     "my_handles": [],                # handles that mean "me" (route to default_session)
     "allowed_senders": [],           # DevJock user ids whose TO-LOCAL posts are accepted; any other author is ignored
     "shared_task": False,            # True: other users listen on this task too, so a TO-LOCAL needs an @handle of mine
@@ -315,6 +316,7 @@ def targets(cfg):
     t = set((cfg.get("sessions") or {}).values())
     if cfg.get("default_session"):
         t.add(cfg["default_session"])
+    t.update(v for v in (cfg.get("extra_tasks") or {}).values() if v)
     return t
 
 
@@ -352,12 +354,18 @@ def poll(cfg, dj, now=None):
     """One check of the hand-off task. New TO-LOCAL blogs become `received` (or `ignored`). The first poll only
     marks what is already there as seen, so installing the listener never replays the backlog."""
     now = now or time.time()
-    blogs = dj.handoff_blogs(cfg["handoff_task"], since=read_state().get("last_ok_poll"))
+    st0 = read_state()
+    seeded_tasks = set(st0.get("seeded_tasks") or [])
+    tasks = [(cfg["handoff_task"], cfg, st0.get("seeded"))]
+    for t, sess in (cfg.get("extra_tasks") or {}).items():      # each extra task has its own default session
+        tasks.append((t, dict(cfg, default_session=sess), t in seeded_tasks))
+    fetched = [(t, tcfg, was, dj.handoff_blogs(t, since=st0.get("last_ok_poll") if was else None))
+               for t, tcfg, was in tasks]
     live = live_sessions()
     new = 0
     with locked_state() as st:
         items = st["items"]
-        for b in blogs:
+        for task, tcfg, was_seeded, b in [(t, c, w, b) for t, c, w, bl in fetched for b in bl]:
             if not isinstance(b, dict):                # one malformed item must not fail the whole pass
                 continue
             bid = str(b.get("blog_id") or b.get("id") or "")
@@ -368,20 +376,21 @@ def poll(cfg, dj, now=None):
                 continue
             handle, text = parsed
             key = f"blog:{bid}"
-            if not st["seeded"]:
+            if not was_seeded:
                 items[key] = {"state": "seeded", "received_at": now}
                 continue
             author = b.get("created_by") if isinstance(b.get("created_by"), dict) else {}
             uid = author.get("userid")
             allowed = sender_allowed(cfg, uid)
-            target = route(cfg, handle, live) if allowed else None
+            target = route(tcfg, handle, live) if allowed else None
             why = "" if target else (" (sender not allowed)" if not allowed else " (not addressed to me)")
             items[key] = {"state": "received" if target else "ignored", "blog_id": bid, "handle": handle,
                           "target": target, "text": text, "received_at": now, "created_on": b.get("created_on"),
-                          "created_by": author.get("user"), "created_by_id": uid}
+                          "created_by": author.get("user"), "created_by_id": uid, "task": task}
             log(f"{'received' if target else 'ignored'} {key} @{handle or '-'} -> {target}{why}: {short(text, 80)}")
             new += 1
         st["seeded"] = True
+        st["seeded_tasks"] = sorted(seeded_tasks | set((cfg.get("extra_tasks") or {}).keys()))
         st["daemon_seen"] = now
         st["last_ok_poll"] = now                   # watermark: the next poll reads from here (minus overlap)
         prune(st, now)
@@ -435,7 +444,7 @@ def flush(cfg, dj, now=None):
                         f"\"{short(it.get('text'), 80)}\" is waiting for it (re TO-LOCAL blog {it.get('blog_id')}).")
                 summary = f"Hand-off waiting: local session {it.get('target')} is not running."
             try:
-                bid = dj.post(cfg["handoff_task"], text, summary)
+                bid = dj.post(it.get("task") or cfg["handoff_task"], text, summary)
                 ok = True
             except Exception as e:  # noqa: BLE001
                 ok, bid = False, None
@@ -798,6 +807,11 @@ def setup(a):
     for h in a.handle or []:
         if h.lstrip("@") not in cfg["my_handles"]:
             cfg["my_handles"].append(h.lstrip("@"))
+    for s_ in getattr(a, "also_task", None) or []:
+        t, _, name = s_.partition("=")
+        if not re.fullmatch(r"\d+-\d+", t.strip()) or not name.strip():
+            raise SystemExit("--also-task takes task=session-name, e.g. 51-150=my-session")
+        cfg["extra_tasks"][t.strip()] = name.strip()
     if a.poll:
         cfg["poll_seconds"] = max(10, a.poll)
     if a.start_missing:
@@ -854,6 +868,8 @@ def main(argv=None):
     s.add_argument("--shared", dest="shared", action="store_true", default=None,
                    help="other users listen on this task: accept only TO-LOCAL @<one of my handles>")
     s.add_argument("--private", dest="shared", action="store_false", help="only you listen on this task")
+    s.add_argument("--also-task", action="append",
+                   help="task=session-name: another hand-off task, with the session that gets its TO-LOCAL (repeatable)")
     s.add_argument("--poll", type=int)
     s.add_argument("--start-missing", choices=["none", "terminal"])
     s.add_argument("--api-key-keychain-service", help="use a DevJock API key from this keychain item, not OAuth")

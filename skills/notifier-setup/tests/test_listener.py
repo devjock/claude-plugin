@@ -20,6 +20,7 @@ class FakeDJ:
 
     def __init__(self):
         self.blogs, self.posts, self.fail = [], [], False
+        self.post_tasks = []
         self.next_id = 900
 
     def add(self, content, author=None):
@@ -30,13 +31,16 @@ class FakeDJ:
 
     def handoff_blogs(self, task, since=None):
         self.since = since
-        return list(self.blogs)
+        return [x for x in self.blogs if not isinstance(x, dict) or x.get("task", "48-1") == task]
 
     def post(self, task, text, summary):
         if self.fail:
             raise L.DevJockError("down")
         self.posts.append(text)
-        return self.add(text).split(":")[1]
+        self.post_tasks.append(task)
+        k = self.add(text)
+        self.blogs[0]["task"] = task
+        return k.split(":")[1]
 
 
 class Base(unittest.TestCase):
@@ -366,7 +370,7 @@ class TestReviewFixes(Base):
 
     def test_setup_flags(self):
         a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
-                      api_key_keychain_service=None, allow_sender=[42], shared=True)
+                      api_key_keychain_service=None, also_task=None, allow_sender=[42], shared=True)
         with mock.patch.object(L, "my_user_id", side_effect=AssertionError("not needed: allowlist set")):
             cfg = L.setup(a)
         self.assertEqual(cfg["allowed_senders"], [7, 42])
@@ -376,7 +380,7 @@ class TestReviewFixes(Base):
         self.cfg["allowed_senders"] = []
         L.save_json(L.home() / "config.json", self.cfg)
         a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
-                      api_key_keychain_service=None, allow_sender=None, shared=None)
+                      api_key_keychain_service=None, also_task=None, allow_sender=None, shared=None)
         with mock.patch.object(L, "my_user_id", return_value=2359):
             cfg = L.setup(a)
         self.assertEqual(cfg["allowed_senders"], [2359])
@@ -453,3 +457,43 @@ class TestFollowups(Base):
         L.claim("dj_main", "s1", now=L.time.time() - (L.REOFFER_HOURS + 1) * 3600)
         with redirect_stdout(io.StringIO()):
             self.assertIsNone(L.hook_prompt({"session_id": "s1"}))
+
+
+class TestExtraTasks(Base):
+    """A second hand-off task with its own default session (retires the separate local notifier session)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["extra_tasks"] = {"51-150": "dj_iris"}
+        L.save_json(L.home() / "config.json", self.cfg)
+
+    def add_on(self, task, content):
+        k = self.dj.add(content)
+        self.dj.blogs[0]["task"] = task
+        return k
+
+    def test_extra_task_routes_to_its_own_default_and_answers_there(self):
+        old = self.add_on("51-150", "<p>TO-LOCAL: backlog</p>")
+        L.poll(self.cfg, self.dj)                               # seeds both tasks
+        self.assertEqual(self.items()[old]["state"], "seeded")
+        k1 = self.add_on("51-150", "<p>TO-LOCAL: for iris</p>")
+        k2 = self.dj.add("<p>TO-LOCAL: for main</p>")
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[k1]["target"], "dj_iris")
+        self.assertEqual(self.items()[k2]["target"], "dj_main")
+        self.assertIn("dj_iris", L.targets(self.cfg))
+        self.live("dj_iris", "s7")
+        L.claim("dj_iris", "s7")
+        L.flush(self.cfg, self.dj)
+        self.assertEqual(self.dj.post_tasks, ["51-150"])         # the ack goes on the task the hand-off came from
+
+    def test_task_added_later_is_seeded_not_replayed(self):
+        self.cfg["extra_tasks"] = {}
+        L.poll(self.cfg, self.dj)
+        self.cfg["extra_tasks"] = {"51-150": "dj_iris"}
+        old = self.add_on("51-150", "<p>TO-LOCAL: old</p>")
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[old]["state"], "seeded")
+        new = self.add_on("51-150", "<p>TO-LOCAL: new</p>")
+        L.poll(self.cfg, self.dj)
+        self.assertEqual(self.items()[new]["state"], "received")

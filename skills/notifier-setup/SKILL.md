@@ -50,6 +50,12 @@ Do not point the listener at a Claude Code session running with bypass permissio
 5. Optional check: `python3 L send "reply pong with the done command"` posts a test hand-off to the default
    session. On a `--shared` task a hand-off with no handle is ignored, so add `--to <one of your handles>`. Only do this if the user agrees: on a shared hand-off task, other people read it too.
 
+## More than one hand-off task
+
+`python3 L setup --also-task <task>=<session-name>` adds another task to watch. A `TO-LOCAL:` with no handle on that
+task goes to the session named there, and the FROM-LOCAL answers are posted on that same task. A task added later
+is not replayed: only hand-offs posted after it was added are delivered. Run `python3 L install` after changing it.
+
 ## Requirements
 
 macOS (launchd), Python 3, and a Claude Code version whose hooks support `asyncRewake` (the wake). If a wake is
