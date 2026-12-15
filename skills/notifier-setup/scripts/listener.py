@@ -67,6 +67,7 @@ DEFAULTS = {
     "start_cooldown_minutes": 10,
     "flag_handoffs": True,           # hand-offs = chats flagged action_required for this user (the standard way)
     "flag_default_session": None,    # session told about a flagged chat on a task that has no session of its own
+    "route_by_task": True,           # a flagged chat goes to the running local session whose name has the chat's task id
     "blog_handoffs": False,          # RETIRED (Rohi, 2026-12-14): TO-LOCAL blog posts. Off unless set true.
     "auth": "oauth",                 # "oauth" (the plugin's DevJock sign-in) | {"keychain_service": "<name>"}
     "devjock_env": "production",
@@ -321,6 +322,82 @@ def session_entry(session_id, registry_dir=None):
     return best
 
 
+TASK_IN_NAME = re.compile(r"(?:^|[_/])(\d+-\d+)(?=[_/]|$)")
+
+
+def task_of(name):
+    """dj_48-42257_notifications.nellie/local -> 48-42257 (the session naming standard)."""
+    m = TASK_IN_NAME.search(name or "")
+    return m.group(1) if m else None
+
+
+def transcript_name(session_id, projects_dir=None):
+    """The session's name from its transcript: the registry entry can be missing while the session runs
+    (2026-12-15: six of seven running sessions had none)."""
+    d = Path(projects_dir or os.environ.get("CLAUDE_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
+    for f in d.glob(f"*/{session_id}.jsonl") if session_id and d.exists() else []:
+        with contextlib.suppress(OSError):
+            size = f.stat().st_size
+            for span in (2_000_000, size):
+                with open(f, "rb") as fh:
+                    fh.seek(max(0, size - span))
+                    lines = fh.read().splitlines()
+                for ln in reversed(lines):
+                    if b'"agent-name"' in ln[:200] or b'"custom-title"' in ln[:200]:
+                        with contextlib.suppress(ValueError):
+                            e = json.loads(ln)
+                            n = e.get("agentName") or e.get("customTitle")
+                            if n:
+                                return n
+                if span >= size:
+                    break
+    return None
+
+
+def claude_pid():
+    """The Claude Code process this hook runs under, or None."""
+    pid = os.getppid()
+    for _ in range(6):
+        try:
+            r = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+            ppid, _, cmd = r.stdout.strip().partition(" ")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if re.match(r"\s*(\S*/)?claude(\s|$)", cmd):
+            return pid
+        if not ppid.strip().isdigit() or int(ppid) <= 1:
+            return None
+        pid = int(ppid)
+    return None
+
+
+def session_name(sid):
+    e = session_entry(sid) or {}
+    return e.get("name") or transcript_name(sid)
+
+
+def register(name, sid, pid):
+    """A session whose hooks run records itself, so the daemon knows who can be woken."""
+    if not name:
+        return
+    cur = (read_state().get("sessions_seen") or {}).get(name) or {}
+    if cur.get("sid") == sid and cur.get("pid") == pid:
+        return
+    with locked_state() as st:
+        st.setdefault("sessions_seen", {})[name] = {"sid": sid, "pid": pid, "at": time.time()}
+
+
+def partner_for_task(task, st):
+    """The running local session named for this task, or None."""
+    hits = [(v.get("at", 0), n) for n, v in (st.get("sessions_seen") or {}).items()
+            if task and task_of(n) == task and pid_alive(v.get("pid"))]
+    return max(hits)[1] if hits else None
+
+
+def is_target(cfg, name):
+    return bool(name) and (name in targets(cfg) or bool(cfg.get("route_by_task", True) and task_of(name)))
+
+
 def pid_alive(pid):
     try:
         os.kill(int(pid), 0)
@@ -420,10 +497,11 @@ def poll(cfg, dj, now=None):
     return new
 
 
-def session_for_task(cfg, task):
+def session_for_task(cfg, task, st=None):
     if task and task == cfg.get("handoff_task"):
         return cfg.get("default_session")
-    return (cfg.get("extra_tasks") or {}).get(task) or cfg.get("flag_default_session")
+    partner = partner_for_task(task, st or {}) if cfg.get("route_by_task", True) else None
+    return (cfg.get("extra_tasks") or {}).get(task) or partner or cfg.get("flag_default_session")
 
 
 def poll_flags(cfg, dj, now=None):
@@ -453,7 +531,7 @@ def poll_flags(cfg, dj, now=None):
             text = (last.get("message") or "").strip() or "No agent message came with the flag; open the chat."
             if str(last.get("truncated")).lower() == "true":
                 text += f"\n(message cut; the rest is in chat c{cid})"
-            target = session_for_task(cfg, task)
+            target = session_for_task(cfg, task, st)
             items[key] = {"state": "received" if target else "ignored", "source": "flag", "chat_id": cid,
                           "chat_name": c.get("chat_name"), "task": task, "target": target, "text": text,
                           "workspace_id": c.get("workspace_id") or tc.get("workspace_id"), "received_at": now,
@@ -719,17 +797,20 @@ def hook_wait(hook=None, now=time.time, sleep=time.sleep, max_seconds=WAIT_MAX):
 
 def _wait_loop(cfg, sid, now, sleep, max_seconds):
     t0 = now()
-    name, seen_pid = None, None
+    name, seen_pid, looked = None, claude_pid(), False
     while now() - t0 < max_seconds:
         e = session_entry(sid)
         if e:
             name = e.get("name") or name
             seen_pid = e.get("pid") or seen_pid
+        if not name and not looked:
+            name, looked = transcript_name(sid), True
         if seen_pid and not pid_alive(seen_pid):
             return 0                               # the session is gone
-        if name and name not in targets(cfg):
+        if name and not is_target(cfg, name):
             return 0                               # not a hand-off target: cost nothing
         if name:
+            register(name, sid, seen_pid)
             got = claim(name, sid)
             if got:
                 sys.stderr.write(wake_message(got) + "\n")
@@ -767,10 +848,10 @@ def hook_prompt(hook=None):
     sid = str(hook.get("session_id") or "")
     if not cfg or not sid:
         return None
-    e = session_entry(sid) or {}
-    name = e.get("name")
-    if not name or name not in targets(cfg):
+    name = session_name(sid)
+    if not is_target(cfg, name):
         return None
+    register(name, sid, (session_entry(sid) or {}).get("pid") or claude_pid())
     got = claim(name, sid)
     now = time.time()
     # Re-offer in full anything delivered but not finished: an exit-2 wake can be lost (session closing, a client

@@ -63,7 +63,8 @@ class Base(unittest.TestCase):
         self.reg = t / "sessions"
         self.reg.mkdir()
         self.env = mock.patch.dict(os.environ, {"DEVJOCK_LISTENER_HOME": str(t / "home"),
-                                                "CLAUDE_SESSIONS_DIR": str(self.reg)})
+                                                "CLAUDE_SESSIONS_DIR": str(self.reg),
+                                                "CLAUDE_PROJECTS_DIR": str(t / "projects")})
         self.env.start()
         self.cfg = dict(L.DEFAULTS, handoff_task="48-1", default_session="dj_main",
                         sessions={"foodie": "dj_food"}, my_handles=["rohi"],
@@ -632,3 +633,42 @@ class TestFlagHandoffs(Base):
         self.assertEqual(self.items()[k]["state"], "done")
         L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
         self.assertEqual(self.dj.posts + self.dj.replies, [])
+
+
+class TestPartnerRouting(Base):
+    """Rohi, 2026-12-15: cloud agents must reach THEIR local partner, and a session with no registry entry must wake."""
+
+    def flag(self, cid, task):
+        self.dj.flags.append({"id": cid, "chat_name": "c", "action_required": 7, "action_required_on": "2026-12-15 08:00:00",
+                              "workspace_id": 48, "task_context": {"task_id": task},
+                              "last_agent_message": {"message": "ask", "truncated": "False"}})
+        return f"chat:{cid}@2026-12-15T08:00:00"
+
+    def test_task_of(self):
+        self.assertEqual(L.task_of("dj_48-41000_baq.barbie/local"), "48-41000")
+        self.assertEqual(L.task_of("devjock_51-150_notifications-iris"), "51-150")
+        self.assertIsNone(L.task_of("my session 2026-12-15"))
+
+    def test_goes_to_partner_when_running_else_to_the_ea(self):
+        self.cfg["flag_default_session"] = "dj_iris"
+        L.register("dj_48-41000_baq.barbie/local", "s-b", os.getpid())
+        L.register("dj_48-7_gone/local", "s-g", 999999)
+        k1, k2 = self.flag(1, "48-41000"), self.flag(2, "48-7")
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k1]["target"], "dj_48-41000_baq.barbie/local")
+        self.assertEqual(self.items()[k2]["target"], "dj_iris")
+
+    def test_session_without_registry_entry_is_named_from_transcript_and_woken(self):
+        d = Path(self.tmp.name) / "projects" / "p"
+        d.mkdir(parents=True)
+        (d / "s-x.jsonl").write_text('{"type":"user"}\n{"type":"agent-name","agentName":"dj_48-9_x/local","sessionId":"s-x"}\n')
+        L.register("dj_48-9_x/local", "s-x", os.getpid())
+        k = self.flag(3, "48-9")
+        L.poll_flags(self.cfg, self.dj)
+        with mock.patch("sys.stderr", new=io.StringIO()) as err, mock.patch.object(L, "claude_pid", lambda: os.getpid()):
+            self.assertEqual(L._wait_loop(self.cfg, "s-x", L.time.time, lambda s: None, 5), 2)
+        self.assertIn(k, err.getvalue())
+
+    def test_unnamed_or_taskless_session_is_not_a_target(self):
+        self.assertFalse(L.is_target(self.cfg, None))
+        self.assertFalse(L.is_target(self.cfg, "scratch"))
