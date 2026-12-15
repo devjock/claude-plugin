@@ -504,6 +504,20 @@ def session_for_task(cfg, task, st=None):
     return (cfg.get("extra_tasks") or {}).get(task) or partner or cfg.get("flag_default_session")
 
 
+ASK_WAIT = 180
+
+
+def _epoch(text):
+    """DevJock timestamps are US Eastern wall time. None when missing or unreadable."""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        t = datetime.strptime(str(text)[:19], "%Y-%m-%d %H:%M:%S")
+        return t.replace(tzinfo=ZoneInfo("America/New_York")).timestamp()
+    except Exception:  # noqa: BLE001  (no zoneinfo data: deliver without waiting)
+        return None
+
+
 def poll_flags(cfg, dj, now=None):
     """The standard hand-off (Rohi, 2026-12-14): a cloud agent flags its own chat action_required for the user. The
     chat's last agent message is the ask; it goes to the session of the chat's task. The answer is posted into the
@@ -528,6 +542,11 @@ def poll_flags(cfg, dj, now=None):
             tc = c.get("task_context") if isinstance(c.get("task_context"), dict) else {}
             task = tc.get("task_id") or ""
             last = c.get("last_agent_message") if isinstance(c.get("last_agent_message"), dict) else {}
+            # The agent flags its chat DURING its turn; its ask is saved when the turn ends. Until then the last
+            # message is the previous one (2026-12-15: the wrong text was delivered). Wait for it, up to ASK_WAIT.
+            flagged, said = _epoch(c.get("action_required_on")), _epoch(last.get("created_on"))
+            if flagged and (not said or said < flagged) and now - flagged < ASK_WAIT:
+                continue
             text = (last.get("message") or "").strip() or "No agent message came with the flag; open the chat."
             if str(last.get("truncated")).lower() == "true":
                 text += f"\n(message cut; the rest is in chat c{cid})"

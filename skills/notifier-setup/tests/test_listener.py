@@ -672,3 +672,20 @@ class TestPartnerRouting(Base):
     def test_unnamed_or_taskless_session_is_not_a_target(self):
         self.assertFalse(L.is_target(self.cfg, None))
         self.assertFalse(L.is_target(self.cfg, "scratch"))
+
+    def test_waits_for_the_ask_that_follows_the_flag(self):
+        k = self.flag(9, "48-1")
+        at = L._epoch("2026-12-15 08:00:00")
+        lm = self.dj.flags[-1]["last_agent_message"]
+        lm.update(created_on="2026-12-15 07:50:00", message="previous message")
+        L.poll_flags(self.cfg, self.dj, now=at + 6)
+        self.assertNotIn(k, self.items())                       # the turn is still running
+        lm.update(created_on="2026-12-15 08:00:20", message="the real ask")
+        L.poll_flags(self.cfg, self.dj, now=at + 36)
+        self.assertEqual(self.items()[k]["text"], "the real ask")
+
+    def test_ask_wait_is_bounded(self):
+        k = self.flag(10, "48-1")
+        self.dj.flags[-1]["last_agent_message"]["created_on"] = "2026-12-15 07:50:00"
+        L.poll_flags(self.cfg, self.dj, now=L._epoch("2026-12-15 08:00:00") + L.ASK_WAIT + 1)
+        self.assertEqual(self.items()[k]["state"], "received")
