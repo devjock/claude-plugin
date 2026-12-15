@@ -21,6 +21,7 @@ class FakeDJ:
     def __init__(self):
         self.blogs, self.posts, self.fail = [], [], False
         self.post_tasks = []
+        self.flags, self.replies, self.cleared = [], [], []
         self.next_id = 900
 
     def add(self, content, author=None):
@@ -32,6 +33,18 @@ class FakeDJ:
     def handoff_blogs(self, task, since=None):
         self.since = since
         return [x for x in self.blogs if not isinstance(x, dict) or x.get("task", "48-1") == task]
+
+    def flagged_chats(self, user_id):
+        return list(self.flags)
+
+    def reply_chat(self, chat_id, workspace_id, text, timeout=600):
+        if self.fail:
+            raise L.DevJockError("down")
+        self.replies.append((str(chat_id), text))
+        self.flags = [f for f in self.flags if str(f["id"]) != str(chat_id)]     # posting as the user clears it
+
+    def clear_flag(self, chat_id):
+        self.cleared.append(str(chat_id))
 
     def post(self, task, text, summary):
         if self.fail:
@@ -370,7 +383,7 @@ class TestReviewFixes(Base):
 
     def test_setup_flags(self):
         a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
-                      api_key_keychain_service=None, also_task=None, allow_sender=[42], shared=True)
+                      api_key_keychain_service=None, also_task=None, flag_default_session=None, blog_handoffs=None, allow_sender=[42], shared=True)
         with mock.patch.object(L, "my_user_id", side_effect=AssertionError("not needed: allowlist set")):
             cfg = L.setup(a)
         self.assertEqual(cfg["allowed_senders"], [7, 42])
@@ -380,7 +393,7 @@ class TestReviewFixes(Base):
         self.cfg["allowed_senders"] = []
         L.save_json(L.home() / "config.json", self.cfg)
         a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
-                      api_key_keychain_service=None, also_task=None, allow_sender=None, shared=None)
+                      api_key_keychain_service=None, also_task=None, flag_default_session=None, blog_handoffs=None, allow_sender=None, shared=None)
         with mock.patch.object(L, "my_user_id", return_value=2359):
             cfg = L.setup(a)
         self.assertEqual(cfg["allowed_senders"], [2359])
@@ -512,7 +525,7 @@ class TestFyi(Base):
         got = L.claim("dj_main", "s1")
         msg = L.wake_message(got)
         self.assertIn("Nate sent a brief", msg)
-        self.assertIn("no reply is wanted", msg)
+        self.assertIn("nothing is posted back", msg)
         self.assertNotIn("--result", msg)
         self.assertNotIn("Got it", msg)
         self.assertEqual(self.items()[k]["state"], "done")
@@ -525,3 +538,97 @@ class TestFyi(Base):
         L.poll(self.cfg, self.dj)
         L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
         self.assertEqual(self.dj.posts, [])
+
+
+class TestFlagHandoffs(Base):
+    """The standard hand-off: a chat flagged action_required (Rohi, 2026-12-14). No hand-off blog posts."""
+
+    def flag(self, cid, task, msg, on="2026-12-14 18:00:00"):
+        self.dj.flags.append({"id": cid, "chat_name": f"chat {cid}", "action_required": 7, "action_required_on": on,
+                              "workspace_id": 48, "task_context": {"task_id": task, "workspace_id": 48},
+                              "last_agent_message": {"message": msg, "truncated": "False"}})
+        return f"chat:{cid}@{on.replace(' ', 'T')}"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["extra_tasks"] = {"51-150": "dj_iris"}
+
+    def test_flag_delivered_answered_in_chat_and_no_blog(self):
+        k = self.flag(500, "48-1", "Please run the report and tell me the total.")
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["target"], "dj_main")
+        self.live("dj_main", "s1")
+        got = L.claim("dj_main", "s1")
+        msg = L.wake_message(got)
+        self.assertIn("run the report", msg)
+        self.assertIn("https://www.devjock.ai/chat/500", msg)
+        self.assertIn(f"done {k}", msg)
+        self.assertNotIn(" ", k)                               # the key is typed in a shell command
+        L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
+        self.assertEqual(self.dj.posts, [])                    # no ack, no notice, nothing on any task
+        L.done(k, "The total is 42.", self.cfg, self.dj)
+        self.assertEqual(self.dj.replies, [("500", "Answer from the local Claude Code session dj_main: The total is 42.")])
+        self.assertEqual(self.items()[k]["state"], "done")
+        self.assertEqual(self.dj.posts, [])
+        L.poll_flags(self.cfg, self.dj)                        # the flag is gone: nothing new
+        self.assertEqual(len(self.items()), 1)
+
+    def test_routing_by_task_and_default(self):
+        k1 = self.flag(501, "51-150", "for iris")
+        k2 = self.flag(502, "99-9", "no session for this task")
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k1]["target"], "dj_iris")
+        self.assertEqual(self.items()[k2]["state"], "ignored")
+        self.cfg["flag_default_session"] = "dj_iris"
+        k3 = self.flag(503, "99-9", "now the EA is told")
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k3]["target"], "dj_iris")
+
+    def test_reflag_is_a_new_handoff_and_cleared_flag_is_withdrawn(self):
+        k1 = self.flag(504, "48-1", "first")
+        L.poll_flags(self.cfg, self.dj)
+        self.dj.flags = []                                     # the user answered in DevJock before delivery
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k1]["state"], "dismissed")
+        self.assertEqual(L.claim("dj_main", "s1"), [])
+        k2 = self.flag(504, "48-1", "second", on="2026-12-14 19:00:00")
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k2]["state"], "received")
+
+    def test_failed_answer_is_retried_not_lost(self):
+        k = self.flag(505, "48-1", "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        self.dj.fail = True
+        L.done(k, "answer", self.cfg, self.dj)
+        self.assertNotEqual(self.items()[k]["state"], "done")
+        self.dj.fail = False
+        L.flush(self.cfg, self.dj, now=L.time.time() + 600)
+        self.assertEqual(len(self.dj.replies), 1)
+        self.assertEqual(self.items()[k]["state"], "done")
+
+    def test_dismiss_clears_the_flag(self):
+        k = self.flag(506, "48-1", "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k)
+        self.assertEqual(self.dj.cleared, ["506"])
+
+    def test_blog_path_is_off_by_default(self):
+        self.assertFalse(L.DEFAULTS["blog_handoffs"])
+        self.assertTrue(L.DEFAULTS["flag_handoffs"])
+        calls = []
+        dj = mock.Mock(flagged_chats=lambda u: [], handoff_blogs=lambda *a, **k: calls.append(a) or [])
+        L.daemon(dict(self.cfg), dj, once=True)
+        self.assertEqual(calls, [])
+
+    def test_tell_is_local_and_posts_nothing(self):
+        k = L.tell("dj_main", "Nate sent a brief")
+        self.live("dj_main", "s1")
+        msg = L.wake_message(L.claim("dj_main", "s1"))
+        self.assertIn("Nate sent a brief", msg)
+        self.assertNotIn("--result", msg)
+        self.assertEqual(self.items()[k]["state"], "done")
+        L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
+        self.assertEqual(self.dj.posts + self.dj.replies, [])

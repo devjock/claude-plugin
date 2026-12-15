@@ -47,17 +47,15 @@ Ask Claude to "make me a checklist" or "check off item 4" and the **checklist-ma
 
 ## Local partner listener (cloud hand-offs to Claude Code)
 
-DevJock cloud heads can hand work to your Claude Code sessions. Say "set up the notifier" (the **notifier-setup**
+DevJock cloud agents can hand work to your Claude Code sessions. Say "set up the notifier" (the **notifier-setup**
 skill) and Claude asks for your hand-off task and the session that should get hand-offs, then installs a small
-background listener (macOS, a launchd agent). A blog on that task starting `TO-LOCAL:` (or `TO-LOCAL @handle:` for
-a named session) reaches the session once and wakes it, a `FROM-LOCAL: Got it` blog is posted, and the session's
-result follows as a `FROM-LOCAL:` blog. Nothing on your computer talks to Slack or any other messaging service.
-"Uninstall the notifier" removes it.
+background listener (macOS, a launchd agent). A cloud agent flags its chat as waiting on you (action required); the
+listener wakes the right session with the chat's last message; the session's answer is posted into that chat, which
+clears the flag. No specially formatted blog posts. "Uninstall the notifier" removes it.
 
-The text of a hand-off drives a local Claude Code session, so only posts written by an allowed sender (you, by
-default) are accepted; everyone else's are ignored. A post by a DevJock cloud agent acting for you carries
-your user id, so the boundary is you and every DevJock agent that runs as you, including one prompt-injected by an
-email or web page it read. Do not point the listener at a session running with bypass permissions. The listener's hooks ship to every plugin user but do nothing
+A flagged chat's last message drives a local Claude Code session, and any agent with access to one of your
+workspaces can flag a chat for you, including one prompt-injected by an email or web page it read. Do not point the
+listener at a session running with bypass permissions. The listener's hooks ship to every plugin user but do nothing
 (exit at once, no files, no network) until you set the listener up, and nothing at all on Windows.
 
 ## Using the Chat tab
