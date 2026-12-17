@@ -43,7 +43,9 @@ class FakeDJ:
         self.replies.append((str(chat_id), text))
         self.flags = [f for f in self.flags if str(f["id"]) != str(chat_id)]     # posting as the user clears it
 
-    def clear_flag(self, chat_id):
+    def clear_flag(self, chat_id, flagged_on=None):
+        if flagged_on and any(str(f["id"]) == str(chat_id) and f["action_required_on"] != flagged_on for f in self.flags):
+            return
         self.cleared.append(str(chat_id))
 
     def post(self, task, text, summary):
@@ -385,7 +387,7 @@ class TestReviewFixes(Base):
     def test_setup_flags(self):
         a = mock.Mock(task=None, default_session=None, session=None, handle=None, poll=None, start_missing=None,
                       api_key_keychain_service=None, also_task=None, flag_default_session=None, blog_handoffs=None, allow_sender=[42], shared=True)
-        with mock.patch.object(L, "my_user_id", side_effect=AssertionError("not needed: allowlist set")):
+        with mock.patch.object(L, "my_user_id", return_value=7):
             cfg = L.setup(a)
         self.assertEqual(cfg["allowed_senders"], [7, 42])
         self.assertTrue(cfg["shared_task"])
@@ -689,3 +691,41 @@ class TestPartnerRouting(Base):
         self.dj.flags[-1]["last_agent_message"]["created_on"] = "2026-12-15 07:50:00"
         L.poll_flags(self.cfg, self.dj, now=L._epoch("2026-12-15 08:00:00") + L.ASK_WAIT + 1)
         self.assertEqual(self.items()[k]["state"], "received")
+
+
+class TestReviewFixes20(Base):
+    """CodeRabbit on PR 20."""
+
+    def flag(self, cid, on):
+        self.dj.flags.append({"id": cid, "chat_name": "c", "action_required": 7, "action_required_on": on,
+                              "workspace_id": 48, "task_context": {"task_id": "48-1"},
+                              "last_agent_message": {"message": "ask", "truncated": "False", "created_on": on}})
+        return f"chat:{cid}@{on.replace(' ', 'T')}"
+
+    def test_recipient_is_me_not_first_allowed_sender(self):
+        self.cfg["me"] = 9
+        seen = []
+        self.dj.flagged_chats = lambda u: seen.append(u) or []
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(seen, [9])
+
+    def test_dismiss_leaves_a_newer_flag(self):
+        k = self.flag(700, "2026-12-15 08:00:00")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        self.dj.flags[0]["action_required_on"] = "2026-12-15 09:00:00"      # flagged again since
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k)
+        self.assertEqual(self.dj.cleared, [])
+
+    def test_dismissed_answer_is_never_posted(self):
+        k = self.flag(701, "2026-12-15 08:00:00")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with L.locked_state() as st:
+            st["items"][k].update(result="x", state="dismissed")
+        L.flush(self.cfg, self.dj, now=L.time.time() + 600)
+        self.assertEqual(self.dj.replies, [])
+
+    def test_tell_keys_are_unique(self):
+        self.assertNotEqual(L.tell("dj_main", "a"), L.tell("dj_main", "b"))

@@ -266,7 +266,12 @@ class DevJock:
             "chat_id": str(chat_id), "workspace_id": int(workspace_id), "message": text,
             "agent_identity": {"instance_id": "devjock-local-listener", "client": "claude-code"}}, timeout=timeout)
 
-    def clear_flag(self, chat_id):
+    def clear_flag(self, chat_id, flagged_on=None):
+        """Clear the flag, but only the one this hand-off came from: a newer flag on the chat is left alone."""
+        if flagged_on:
+            m = self.call("read_agent_session_metadata", {"chat_id": int(chat_id)})
+            if isinstance(m, dict) and str(m.get("action_required_on") or "") != str(flagged_on):
+                return {"skipped": "the chat was flagged again since"}
         return self.call("update_agent_session_metadata", {"chat_id": int(chat_id), "action_required": 0})
 
     def post(self, task, text, summary):
@@ -524,7 +529,7 @@ def poll_flags(cfg, dj, now=None):
     chat, which clears the flag. A flag set again later is a new hand-off (the key carries action_required_on). A
     flag cleared in DevJock before delivery withdraws the hand-off."""
     now = now or time.time()
-    user = (cfg.get("allowed_senders") or [None])[0]
+    user = cfg.get("me") or (cfg.get("allowed_senders") or [None])[0]   # whose flags these are: the signed-in user
     if not user:
         return 0
     rows = dj.flagged_chats(user)
@@ -647,15 +652,15 @@ FYI_RE = re.compile(r"^\s*FYI\s*:\s*", re.I)
 
 
 def _due(kind, it, cfg, now):
-    if it.get("fyi"):                              # an FYI is told once and answered with nothing: no echo
+    if it.get("fyi") or it.get("state") == "dismissed":   # nothing is posted for an FYI or a dismissed item
         return False
-    if it.get("source") == "flag":                 # a flagged chat gets exactly one post: the answer
-        return kind == "result" and bool(it.get("result")) and it.get("state") != "done"
     inflight = (it.get("posting") or {}).get(kind)
-    if inflight and now - inflight < 180:
+    if inflight and now - inflight < 180:          # another flush is posting it: never twice
         return False
     if (it.get(f"{kind}_failed_at") or 0) > now - 60:
         return False
+    if it.get("source") == "flag":                 # a flagged chat gets exactly one post: the answer
+        return kind == "result" and bool(it.get("result")) and it.get("state") != "done"
     if kind == "ack":
         return it.get("state") == "delivered" and not it.get("ack_blog_id")
     if kind == "result":
@@ -774,7 +779,7 @@ def tell(session, text, fyi=True):
     """Local hand-off with no cloud round trip: put a message in front of a local session (used by the notifier on
     this computer to pass on what it told the user). Nothing is posted anywhere."""
     now = time.time()
-    key = f"local:{int(now * 1000)}"
+    key = f"local:{int(now * 1000)}-{os.urandom(2).hex()}"
     with locked_state() as st:
         st["items"][key] = {"state": "received", "source": "local", "fyi": bool(fyi), "target": session,
                             "text": text.strip(), "received_at": now,
@@ -856,7 +861,7 @@ def dismiss(key):
         out = dict(it)
     if out.get("source") == "flag" and out.get("state") == "dismissed":
         with contextlib.suppress(Exception):       # do not leave the chat flagged with nobody on it
-            DevJock(load_config()).clear_flag(out["chat_id"])
+            DevJock(load_config()).clear_flag(out["chat_id"], out.get("created_on"))
     return out
 
 
@@ -1044,8 +1049,10 @@ def setup(a):
     for u in a.allow_sender or []:
         if u not in cfg["allowed_senders"]:
             cfg["allowed_senders"].append(u)
+    if not cfg.get("me"):
+        cfg["me"] = my_user_id(cfg)
     if not cfg["allowed_senders"] and getattr(a, "resolve_me", True):
-        me = my_user_id(cfg)
+        me = cfg.get("me")
         if me:
             cfg["allowed_senders"].append(me)
     if not cfg["allowed_senders"]:
