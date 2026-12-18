@@ -20,7 +20,7 @@ Pieces (all in this one file, stdlib only):
                   never re-arms anything.
     hook-prompt   a UserPromptSubmit hook: delivers anything still waiting, reminds the session of open items
     done KEY      what the session runs when it has finished: queues and posts the FROM-LOCAL result
-    setup / install / uninstall / status / pending / poll-once / send     (see --help)
+    setup / install / uninstall / status / check / pending / poll-once / send     (see --help)
 
 State machine per hand-off (state.json, under a file lock): received -> delivered -> acked -> done, or ignored
 (addressed to a handle that is not this user's). A hand-off is handed to a session exactly once (only `received`
@@ -38,6 +38,7 @@ except ImportError:
 import html
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -69,10 +70,15 @@ DEFAULTS = {
     "flag_default_session": None,    # session told about a flagged chat on a task that has no session of its own
     "route_by_task": True,           # a flagged chat goes to the running local session whose name has the chat's task id
     "blog_handoffs": False,          # RETIRED (Rohi, 2026-12-14): TO-LOCAL blog posts. Off unless set true.
+    "claims_dir": "~/.claude/devjock-listener/hosts",   # one claim file per computer; ~/.claude is Syncthing-synced
+    "claim_refresh_minutes": 10,     # a claim file with live sessions is re-stamped this often (a local file, no network)
+    "host": None,                    # this computer's name in its claim file (default: its network name)
+    "fallback_grace_seconds": 90,    # with another computer listening, a new flag waits this long before the fallback
     "auth": "oauth",                 # "oauth" (the plugin's DevJock sign-in) | {"keychain_service": "<name>"}
     "devjock_env": "production",
 }
 MCP_URLS = {"production": "https://tasks-mcp.devjock.com/mcp/", "proto": "https://tasks-mcp.devjockproto.com/mcp/"}
+PROBE_SECONDS = 600                  # a `check` probe on a chat is honoured this long
 WAIT_POLL = 2.0
 WAIT_MAX = 23 * 3600
 
@@ -280,6 +286,20 @@ class DevJock:
             return r.get("blog_id") or r.get("id") or (r.get("data") or {}).get("blog_id") or True
         return True
 
+    def chat_meta(self, chat_id):
+        r = self.call("read_agent_session_metadata", {"chat_id": int(chat_id)})
+        return r if isinstance(r, dict) else {}
+
+    def set_flag(self, chat_id, user_id):
+        return self.call("update_agent_session_metadata", {"chat_id": int(chat_id), "action_required": int(user_id)})
+
+    def head_chat(self, task, user_id=None):
+        """The task's default session (its cloud head): the user's own one if set, else the task's."""
+        r = self.call("read_single_task", {"task_id": task, "resolves": ["default_sessions"]})
+        rows = [d for d in ((r.get("default_sessions") or []) if isinstance(r, dict) else []) if isinstance(d, dict)]
+        rows.sort(key=lambda d: str(d.get("user_id")) != str(user_id))
+        return rows[0].get("chat_id") if rows else None
+
 
 # ------------------------------------------------------------------ parsing and routing
 def plain(content):
@@ -381,15 +401,20 @@ def session_name(sid):
     return e.get("name") or transcript_name(sid)
 
 
-def register(name, sid, pid):
-    """A session whose hooks run records itself, so the daemon knows who can be woken."""
+def register(name, sid, pid, cfg=None):
+    """A session whose hooks run records itself, so the daemon knows who can be woken. A flag ignored earlier
+    because no session owned its task, and still flagged at the last poll, is offered to it at once (no network:
+    the routing uses the other computers' claim files as last read by the daemon)."""
     if not name:
         return
     cur = (read_state().get("sessions_seen") or {}).get(name) or {}
     if cur.get("sid") == sid and cur.get("pid") == pid:
         return
     with locked_state() as st:
-        st.setdefault("sessions_seen", {})[name] = {"sid": sid, "pid": pid, "at": time.time()}
+        now = time.time()
+        st.setdefault("sessions_seen", {})[name] = {"sid": sid, "pid": pid, "at": now}
+        if cfg:
+            reoffer_ignored(cfg, st, now, only_session=name)
 
 
 def partner_for_task(task, st):
@@ -397,6 +422,108 @@ def partner_for_task(task, st):
     hits = [(v.get("at", 0), n) for n, v in (st.get("sessions_seen") or {}).items()
             if task and task_of(n) == task and pid_alive(v.get("pid"))]
     return max(hits)[1] if hits else None
+
+
+# ------------------------------------------------------------------ more than one computer (48-42257)
+# Each listener keeps a claim file, <claims_dir>/<host>.json, in a folder Syncthing shares between the user's
+# computers: {host, at, stale_after_s, tasks: {task: registered_at}, probes: [chat ids]}. `tasks` are the tasks a live
+# session on that computer owns. A listener leaves alone a task that another computer's fresh claim file owns.
+# Nothing is written to DevJock for this, and nothing is written at all while a computer has no live sessions.
+def host_name(cfg):
+    return re.sub(r"[^A-Za-z0-9._-]", "-", (cfg.get("host") or platform.node().split(".")[0] or "computer").strip())
+
+
+def claims_dir(cfg):
+    return Path(os.path.expanduser(cfg.get("claims_dir") or DEFAULTS["claims_dir"]))
+
+
+def me(cfg):
+    return cfg.get("me") or (cfg.get("allowed_senders") or [None])[0]
+
+
+def local_claims(cfg, st):
+    """{task: registered_at} for the tasks a live session on this computer owns: a session named for its task
+    (route_by_task), or the configured session of a hand-off task while it runs."""
+    seen = {n: v for n, v in (st.get("sessions_seen") or {}).items() if pid_alive(v.get("pid"))}
+    out = {}
+    if cfg.get("route_by_task", True):
+        for n, v in seen.items():
+            t = task_of(n)
+            if t:
+                out[t] = max(out.get(t, 0), v.get("at", 0))
+    static = dict(cfg.get("extra_tasks") or {})
+    if cfg.get("handoff_task"):
+        static[cfg["handoff_task"]] = cfg.get("default_session")
+    for t, name in static.items():
+        if name in seen:
+            out[t] = max(out.get(t, 0), seen[name].get("at", 0))
+    return out
+
+
+def live_probes(st, now):
+    return sorted(c for c, p in (st.get("probes") or {}).items() if now - float(p.get("at") or 0) < PROBE_SECONDS)
+
+
+def publish_claims(cfg, now=None, force=False):
+    """Write this computer's claim file when what it claims changed, or re-stamp it every claim_refresh_minutes
+    while it claims something (so a computer that went away ages out). A local file write; Syncthing carries it."""
+    now = now or time.time()
+    st = read_state()
+    claims, probes = local_claims(cfg, st), live_probes(st, now)
+    path = claims_dir(cfg) / f"{host_name(cfg)}.json"
+    last = st.get("claims_published") or {}
+    if not last:                                   # state lost: compare with the file this computer left
+        with contextlib.suppress(OSError, ValueError):
+            last = json.loads(path.read_text())
+    refresh = 60 * float(cfg.get("claim_refresh_minutes") or 10)
+    same = ((last.get("tasks") or {}) == {t: int(a) for t, a in claims.items()}
+            and list(last.get("probes") or []) == probes)
+    if not force and same and (not (claims or probes) or now - float(last.get("at") or 0) < refresh):
+        return None
+    body = {"kind": "devjock-local-listener-claims", "v": 1, "host": host_name(cfg), "user": me(cfg),
+            "at": int(now), "stale_after_s": int(3 * refresh), "probes": probes,
+            "tasks": {t: int(a) for t, a in sorted(claims.items())}}
+    try:
+        save_json(path, body)
+    except OSError as e:
+        log(f"claim file not written: {e}")
+        return None
+    with locked_state() as st2:
+        st2["claims_published"] = {"at": now, "tasks": body["tasks"], "probes": probes}
+    if not same:
+        log(f"claims: {', '.join(body['tasks']) or 'none'}")
+    return body
+
+
+def read_peers(cfg, now=None):
+    """The other computers' claim files (this user's only), cached in state for the hooks."""
+    now = now or time.time()
+    peers = {}
+    d = claims_dir(cfg)
+    for f in sorted(d.glob("*.json")) if d.exists() else []:
+        if f.stem == host_name(cfg) or ".sync-conflict" in f.name:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            b = json.loads(f.read_text())
+            if (isinstance(b, dict) and b.get("kind") == "devjock-local-listener-claims"
+                    and (not me(cfg) or str(b.get("user")) == str(me(cfg)))):
+                peers[str(b.get("host") or f.stem)] = b
+    with locked_state() as st:
+        st["peers"] = peers
+    return peers
+
+
+def fresh_peers(st, now=None):
+    now = now or time.time()
+    return [p for p in (st.get("peers") or {}).values()
+            if isinstance(p, dict) and now - float(p.get("at") or 0) <= float(p.get("stale_after_s") or 1800)]
+
+
+def peer_owner(task, st, now=None):
+    """(host, registered_at) of the newest session on another fresh computer that owns this task, or None."""
+    hits = [(float((p.get("tasks") or {}).get(task) or 0), str(p.get("host"))) for p in fresh_peers(st, now)
+            if task and task in (p.get("tasks") or {})]
+    return (max(hits)[1], max(hits)[0]) if hits else None
 
 
 def is_target(cfg, name):
@@ -503,10 +630,45 @@ def poll(cfg, dj, now=None):
 
 
 def session_for_task(cfg, task, st=None):
+    return decide(cfg, task, st or {})[0]
+
+
+def decide(cfg, task, st, now=None):
+    """(session, why) for a flag on `task`. A configured hand-off task goes to its session. Otherwise a live
+    session for the task on this computer, unless one on another computer registered later (the newest owns it).
+    The fallback (flag_default_session) never takes a task that a live session on another computer owns."""
     if task and task == cfg.get("handoff_task"):
-        return cfg.get("default_session")
-    partner = partner_for_task(task, st or {}) if cfg.get("route_by_task", True) else None
-    return (cfg.get("extra_tasks") or {}).get(task) or partner or cfg.get("flag_default_session")
+        return cfg.get("default_session"), None
+    if (cfg.get("extra_tasks") or {}).get(task):
+        return cfg["extra_tasks"][task], None
+    owner = peer_owner(task, st, now)
+    partner = partner_for_task(task, st) if cfg.get("route_by_task", True) else None
+    if partner:
+        mine = float(((st.get("sessions_seen") or {}).get(partner) or {}).get("at") or 0)
+        if owner and owner[1] > mine:
+            return None, f"a newer session on {owner[0]} owns {task}"
+        return partner, None
+    if owner:
+        return None, f"a live session on {owner[0]} owns {task}"
+    fb = cfg.get("flag_default_session")
+    return fb, (None if fb else "no session for this task yet")
+
+
+def reoffer_ignored(cfg, st, now, only_session=None):
+    """Problem 3 (48-42257): a flag ignored because no session owned its task is offered again once one does, if
+    the chat is still flagged. Also hands a flag back when the other computer that owned its task went away."""
+    n = 0
+    for key, it in st["items"].items():
+        if (it.get("source") != "flag" or it.get("state") != "ignored" or not it.get("still_flagged", True)
+                or it.get("probe")):
+            continue
+        target, why = decide(cfg, it.get("task") or "", st, now)
+        if not target or (only_session and target != only_session):
+            continue
+        it.update(state="received", target=target, reoffered_at=now, received_at=now, why=None)
+        log(f"re-offered {key} ({it.get('task') or 'no task'}) -> {target}: a session for it is up now")
+        n += 1
+    return n
 
 
 ASK_WAIT = 180
@@ -529,10 +691,12 @@ def poll_flags(cfg, dj, now=None):
     chat, which clears the flag. A flag set again later is a new hand-off (the key carries action_required_on). A
     flag cleared in DevJock before delivery withdraws the hand-off."""
     now = now or time.time()
-    user = cfg.get("me") or (cfg.get("allowed_senders") or [None])[0]   # whose flags these are: the signed-in user
+    user = me(cfg)                                 # whose flags these are: the signed-in user
     if not user:
         return 0
     rows = dj.flagged_chats(user)
+    read_peers(cfg, now)                           # local files: no network
+    st_probes = set(live_probes(read_state(), now))
     new, live_keys = 0, set()
     with locked_state() as st:
         items = st["items"]
@@ -550,22 +714,37 @@ def poll_flags(cfg, dj, now=None):
             # The agent flags its chat DURING its turn; its ask is saved when the turn ends. Until then the last
             # message is the previous one (2026-12-15: the wrong text was delivered). Wait for it, up to ASK_WAIT.
             flagged, said = _epoch(c.get("action_required_on")), _epoch(last.get("created_on"))
-            if flagged and (not said or said < flagged) and now - flagged < ASK_WAIT:
+            probe = cid in st_probes                   # this computer's own `check` round trip
+            if not probe and any(cid in (p.get("probes") or []) for p in fresh_peers(st, now)):
+                continue                               # another computer's `check` probe: not a hand-off
+            if not probe and flagged and (not said or said < flagged) and now - flagged < ASK_WAIT:
                 continue
             text = (last.get("message") or "").strip() or "No agent message came with the flag; open the chat."
             if str(last.get("truncated")).lower() == "true":
                 text += f"\n(message cut; the rest is in chat c{cid})"
-            target = session_for_task(cfg, task, st)
+            target, why = decide(cfg, task, st, now)
+            # Another computer listens too: give its claim file a moment to show a session that just came up there,
+            # so the fallback does not grab a flag that session is about to own.
+            if (not probe and target and target == cfg.get("flag_default_session") and fresh_peers(st, now) and flagged
+                    and now - flagged < float(cfg.get("fallback_grace_seconds") or 0)):
+                continue
             items[key] = {"state": "received" if target else "ignored", "source": "flag", "chat_id": cid,
                           "chat_name": c.get("chat_name"), "task": task, "target": target, "text": text,
                           "workspace_id": c.get("workspace_id") or tc.get("workspace_id"), "received_at": now,
-                          "created_on": c.get("action_required_on"), "created_by": c.get("chat_name")}
-            log(f"{'received' if target else 'ignored'} {key} ({task or 'no task'}) -> {target}: {short(text, 80)}")
+                          "created_on": c.get("action_required_on"), "created_by": c.get("chat_name"),
+                          "still_flagged": True, "why": why, "probe": probe}
+            log(f"{'received' if target else 'ignored'} {key} ({task or 'no task'}) -> {target}"
+                f"{f' ({why})' if why and not target else ''}: {short(text, 80)}")
             new += 1
-        for key, it in items.items():               # the flag was cleared in DevJock before a session got it
-            if it.get("source") == "flag" and it.get("state") == "received" and key not in live_keys:
+        for key, it in items.items():
+            if it.get("source") != "flag":
+                continue
+            if it.get("state") == "ignored":
+                it["still_flagged"] = key in live_keys
+            elif it.get("state") == "received" and key not in live_keys:   # cleared in DevJock before delivery
                 it.update(state="dismissed", dismissed_at=now, withdrawn=True)
                 log(f"withdrawn {key}: the flag was cleared in DevJock")
+        reoffer_ignored(cfg, st, now)
         st["daemon_seen"] = now
     return new
 
@@ -652,7 +831,7 @@ FYI_RE = re.compile(r"^\s*FYI\s*:\s*", re.I)
 
 
 def _due(kind, it, cfg, now):
-    if it.get("fyi") or it.get("state") == "dismissed":   # nothing is posted for an FYI or a dismissed item
+    if it.get("fyi") or it.get("probe") or it.get("state") == "dismissed":   # nothing posted for FYI/probe/dismissed
         return False
     inflight = (it.get("posting") or {}).get(kind)
     if inflight and now - inflight < 180:          # another flush is posting it: never twice
@@ -717,6 +896,7 @@ def daemon(cfg, dj=None, once=False, sleep=time.sleep):
             if cfg.get("blog_handoffs"):
                 poll(cfg, dj)
             flush(cfg, dj)
+            publish_claims(cfg)
             start_missing(cfg)
             backoff = 0
         except Exception as e:  # noqa: BLE001
@@ -740,6 +920,10 @@ def claim(session_name, session_id, now=None):
     with locked_state() as st:
         for key, it in sorted(st["items"].items(), key=lambda kv: kv[1].get("received_at", 0)):
             if it.get("state") == "received" and it.get("target") == session_name:
+                if it.get("probe"):                # a `check` round trip: confirmed, never shown to the model
+                    it.update(state="done", delivered_to=session_id, delivered_at=now)
+                    log(f"probe {key} reached {session_name} ({session_id})")
+                    continue
                 it.update(state="done" if it.get("fyi") else ("acked" if it.get("source") == "flag" else "delivered"),
                           delivered_to=session_id, delivered_at=now)
                 got.append((key, dict(it)))
@@ -834,7 +1018,7 @@ def _wait_loop(cfg, sid, now, sleep, max_seconds):
         if name and not is_target(cfg, name):
             return 0                               # not a hand-off target: cost nothing
         if name:
-            register(name, sid, seen_pid)
+            register(name, sid, seen_pid, cfg)
             got = claim(name, sid)
             if got:
                 sys.stderr.write(wake_message(got) + "\n")
@@ -875,7 +1059,7 @@ def hook_prompt(hook=None):
     name = session_name(sid)
     if not is_target(cfg, name):
         return None
-    register(name, sid, (session_entry(sid) or {}).get("pid") or claude_pid())
+    register(name, sid, (session_entry(sid) or {}).get("pid") or claude_pid(), cfg)
     got = claim(name, sid)
     now = time.time()
     # Re-offer in full anything delivered but not finished: an exit-2 wake can be lost (session closing, a client
@@ -994,6 +1178,10 @@ def uninstall(label=LABEL, purge=False):
     if existed:
         p.unlink()
     shutil.rmtree(home() / "bin", ignore_errors=True)
+    cfg = load_config()
+    if cfg:                                        # this computer no longer owns any task
+        with contextlib.suppress(OSError):
+            (claims_dir(cfg) / f"{host_name(cfg)}.json").unlink()
     if purge:
         shutil.rmtree(home(), ignore_errors=True)
     else:
@@ -1072,8 +1260,106 @@ def status():
         counts[it.get("state")] = counts.get(it.get("state"), 0) + 1
     seen = st.get("daemon_seen") or 0
     loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True).returncode == 0
+    cl = st.get("claims_published") or {}
     print(json.dumps({"config": cfg, "home": str(home()), "launchd_loaded": loaded,
-                      "daemon_last_pass_s_ago": int(time.time() - seen) if seen else None, "items": counts}, indent=1))
+                      "daemon_last_pass_s_ago": int(time.time() - seen) if seen else None, "items": counts,
+                      "claims": {"tasks": sorted(cl.get("tasks") or {}),
+                                 "s_ago": int(time.time() - cl["at"]) if cl.get("at") else None},
+                      "other_computers": {p.get("host"): {"s_ago": int(time.time() - float(p.get("at") or 0)),
+                                                          "tasks": sorted(p.get("tasks") or {})}
+                                          for p in (st.get("peers") or {}).values() if isinstance(p, dict)}},
+                     indent=1))
+
+
+def this_session_name():
+    """The name of the Claude Code session this command runs in (its registry entry), or None."""
+    pid = claude_pid()
+    for e in live_sessions().values():
+        if pid and str(e.get("pid")) == str(pid):
+            return e.get("name")
+    return None
+
+
+def check(cfg, session=None, chat=None, probe=True, dj=None, wait=120, sleep=time.sleep, clock=time.time):
+    """On demand only (Rohi, 2026-12-18): is the listener running here, and can this session receive a message
+    from its cloud head? (a) the launchd agent is loaded and the daemon made a pass lately; (b) with probe, a real
+    round trip: flag the head's chat for the user, wait for the daemon to pick the flag up from DevJock, route it
+    here and for this session's waiter to take it, then clear the flag again. The probe is never shown to the
+    model and nothing is posted in the chat. Every other listener of this user skips it (it is named in this
+    computer's claim file, and a flag with no new agent message waits ASK_WAIT before any listener takes it)."""
+    now = clock()
+    st = read_state()
+    out = {"ok": False, "host": host_name(cfg)}
+    if sys.platform == "darwin":
+        out["launchd_loaded"] = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"],
+                                               capture_output=True).returncode == 0
+    seen = st.get("daemon_seen") or 0
+    out["daemon_last_pass_s_ago"] = int(now - seen) if seen else None
+    out["daemon_running"] = bool(seen) and now - seen < 3 * max(10, int(cfg.get("poll_seconds") or 30)) + 30
+    name = session or this_session_name()
+    task = task_of(name) if name else None
+    out.update(session=name, task=task)
+    target, why = decide(cfg, task or "", st, now) if name else (None, "no session name")
+    out["routes_here"] = bool(name) and target == name
+    if not out["routes_here"]:
+        out["why"] = why or (f"flags on {task} go to {target}" if target else "this session is not a hand-off target")
+    if not probe or not out["daemon_running"] or not out["routes_here"]:
+        out["ok"] = out["daemon_running"] and out["routes_here"] and not probe
+        return out
+    dj = dj or DevJock(cfg)
+    user = me(cfg)
+    chat = str(chat or dj.head_chat(task, user) or "")
+    if not chat or not user:
+        out["why"] = "no head chat for this task (pass --chat)" if not chat else "no user id in the config"
+        return out
+    meta = dj.chat_meta(chat)
+    if meta.get("running_turn"):
+        out["why"] = f"the head chat c{chat} is in the middle of a turn; try again in a minute"
+        return out
+    if str(meta.get("action_required") or "0") not in ("0", "", "None"):
+        out["why"] = (f"chat c{chat} is already flagged (for user {meta.get('action_required')}); not probing so a "
+                      "real hand-off is not disturbed. Run `pending`.")
+        return out
+    out["chat"] = chat
+    with locked_state() as s2:
+        s2.setdefault("probes", {})[chat] = {"at": now, "session": name}
+    publish_claims(cfg, now, force=True)          # other computers see the probe before the flag exists
+    flagged_on, key, set_ok = None, None, False
+    try:
+        dj.set_flag(chat, user)
+        set_ok = True
+        flagged_on = dj.chat_meta(chat).get("action_required_on")
+        t0 = clock()
+        while clock() - t0 < wait:
+            items = read_state()["items"]
+            hit = [(k, it) for k, it in items.items() if it.get("probe") and it.get("chat_id") == chat
+                   and it.get("received_at", 0) >= now - 1]
+            if hit:
+                key, it = hit[0]
+                out["daemon_picked_up"] = True
+                out["routed_to"] = it.get("target")
+                if it.get("state") == "done" and it.get("delivered_to"):
+                    out["session_received"] = True
+                    break
+            sleep(2)
+        out.setdefault("daemon_picked_up", False)
+        out.setdefault("session_received", False)
+    finally:
+        with contextlib.suppress(Exception):
+            if set_ok:
+                dj.clear_flag(chat, flagged_on)   # only our flag: a newer one set meanwhile is left alone
+        with locked_state() as s2:
+            (s2.get("probes") or {}).pop(chat, None)
+            for k, it in s2["items"].items():
+                if it.get("probe") and it.get("chat_id") == chat and it.get("state") == "received":
+                    it.update(state="dismissed", dismissed_at=clock())
+        publish_claims(cfg, clock(), force=True)
+    out["ok"] = out["session_received"]
+    if not out["ok"]:
+        out["why"] = ("the daemon did not see the flag within {}s".format(wait) if not out["daemon_picked_up"] else
+                      "routed here, but no waiter in this session took it during this turn (the waiter re-arms when "
+                      "the turn ends; run the check again from a fresh prompt)")
+    return out
 
 
 def pending(session=None):
@@ -1110,6 +1396,11 @@ def main(argv=None):
     u.add_argument("--label", default=LABEL)
     u.add_argument("--purge", action="store_true", help="also delete config and state")
     sub.add_parser("status")
+    ck = sub.add_parser("check", help="on demand: is the listener up, and can this session get its head's messages")
+    ck.add_argument("--session", help="session name (default: the session this runs in)")
+    ck.add_argument("--chat", help="the head chat to probe (default: the task's default session)")
+    ck.add_argument("--no-probe", action="store_true", help="local checks only; touch nothing in DevJock")
+    ck.add_argument("--wait", type=int, default=120)
     sub.add_parser("pending").add_argument("--session")
     sub.add_parser("daemon")
     sub.add_parser("poll-once")
@@ -1168,6 +1459,10 @@ def main(argv=None):
         it = done(a.key, a.result, cfg)
         print(f"{a.key}: {it.get('state')}" + (f", result blog {it.get('result_blog_id')}"
                                                 if it.get("result_blog_id") else ", result queued for the daemon"))
+    elif a.cmd == "check":
+        r = check(cfg, a.session, a.chat, probe=not a.no_probe, wait=min(max(30, a.wait), ASK_WAIT - 30))
+        print(json.dumps(r, indent=1))
+        sys.exit(0 if r.get("ok") else 1)
     elif a.cmd == "tell":
         name = a.session or cfg.get("default_session")
         name = (cfg.get("sessions") or {}).get(name.lstrip("@"), name)

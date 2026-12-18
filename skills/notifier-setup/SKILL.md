@@ -66,7 +66,30 @@ lost, the hand-off is not: the UserPromptSubmit hook re-offers a delivered, unfi
 prompt, then as a one-line reminder on each prompt for up to 24 hours, until the session runs `done` or `dismiss`. Hooks never call the network; the daemon posts the
 acks, results and notices.
 
+## More than one computer
+
+Each listener keeps a small claim file, `~/.claude/devjock-listener/hosts/<computer>.json`, listing the tasks its
+live sessions own. `~/.claude` is synced between the user's Macs (Syncthing), so every listener sees the others'.
+A listener leaves alone a flag whose task a live session on another computer owns: the fallback session
+(`--flag-default-session`) never takes it, and if both computers run a session for the task, the newer one gets it.
+Nothing is sent to DevJock for this. The file is written when the owned tasks change and re-stamped every 10
+minutes while it owns any (a local file; nothing at all while idle). A file older than 30 minutes no longer counts,
+so a computer that went away does not hold its tasks. With another computer listening, a new flag waits 90 s before
+it goes to the fallback, so a session that just started there can claim it first.
+
+A flag passed over because no session owned its task is offered again as soon as a session for that task starts
+(or the computer that owned it lets go), if the chat is still flagged.
+
 ## Check
+
+`python3 L check` (on demand, from inside a session; exit code 0 when all is well) answers two questions: is the
+listener running on this computer, and can this session receive a message from its cloud head? It checks the
+launchd agent and the daemon's last pass, that flags on this session's task are routed to this session, and then
+makes one real round trip: it flags the head chat of the session's task (or `--chat <id>`) for the user, waits for
+the daemon to pick the flag up from DevJock and for this session's waiter to take it, then clears the flag. Nothing
+is posted in the chat and the probe is never shown to the model. It does not probe a chat that is already flagged or
+in the middle of a turn. `--no-probe` does the local checks only and touches nothing in DevJock. Nothing runs on a
+timer; a session that is working reports when it is done, through its normal answer.
 
 `python3 L status` (config, whether the agent is loaded, last pass, counts by state), `python3 L pending`
 (open hand-offs), `python3 L dismiss <key>` (close one without a result), and the log at `~/.devjock/listener/listener.log`.
