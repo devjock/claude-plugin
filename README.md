@@ -58,6 +58,10 @@ workspaces can flag a chat for you, including one prompt-injected by an email or
 listener at a session running with bypass permissions. The listener's hooks ship to every plugin user but do nothing
 (exit at once, no files, no network) until you set the listener up, and nothing at all on Windows.
 
+With the listener on more than one Mac, each one leaves alone the tasks whose session runs on another Mac (they
+share a small claim file through the synced `~/.claude` folder), and `listener.py check` confirms on demand that the
+listener is running and that this session receives its cloud head's messages.
+
 ## Using the Chat tab
 
 The Chat tab loads the plugin's "Initialize DevJock" skill, but not the plugin's own connector. Add DevJock as a **connector** once and the skill works there too:

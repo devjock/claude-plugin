@@ -70,7 +70,7 @@ class Base(unittest.TestCase):
         self.env.start()
         self.cfg = dict(L.DEFAULTS, handoff_task="48-1", default_session="dj_main",
                         sessions={"foodie": "dj_food"}, my_handles=["rohi"],
-                        allowed_senders=[7])
+                        allowed_senders=[7], claims_dir=str(t / "claims"), host="macbook")
         L.save_json(L.home() / "config.json", self.cfg)
         self.dj = FakeDJ()
 
@@ -729,3 +729,316 @@ class TestReviewFixes20(Base):
 
     def test_tell_keys_are_unique(self):
         self.assertNotEqual(L.tell("dj_main", "a"), L.tell("dj_main", "b"))
+
+
+class MultiBase(Base):
+    """48-42257: two computers. This one is the MacBook (fallback Iris); the other's claim file is written by hand."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["flag_default_session"] = "dj_iris"
+        self.now = L.time.time()
+
+    def flag(self, cid, task, on=None, msg="ask"):
+        on = on or L.time.strftime("%Y-%m-%d %H:%M:%S", L.time.localtime(self.now - 3600))
+        self.dj.flags.append({"id": cid, "chat_name": "c", "action_required": 7, "action_required_on": on,
+                              "workspace_id": 48, "task_context": {"task_id": task},
+                              "last_agent_message": {"message": msg, "truncated": "False", "created_on": on}})
+        return f"chat:{cid}@{on.replace(' ', 'T')}"
+
+    def peer(self, tasks, at=None, host="mini", user=7, probes=(), name=None):
+        d = Path(self.cfg["claims_dir"])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / (name or f"{host}.json")).write_text(json.dumps({
+            "kind": "devjock-local-listener-claims", "v": 1, "host": host, "user": user, "probes": list(probes),
+            "at": int(at or self.now), "stale_after_s": 1800, "tasks": tasks}))
+
+
+class TestNoDuplicatesAcrossComputers(MultiBase):
+    def test_fallback_skips_a_task_another_computer_owns(self):
+        self.peer({"48-41000": self.now - 100})
+        k1, k2 = self.flag(1, "48-41000"), self.flag(2, "48-7")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k1]["state"], "ignored")
+        self.assertIn("mini", self.items()[k1]["why"])
+        self.assertEqual(self.items()[k2]["target"], "dj_iris")
+        self.assertEqual(L.claim("dj_iris", "s1")[0][0], k2)            # Iris gets only the unowned one
+
+    def test_stale_foreign_or_conflict_claims_do_not_count(self):
+        self.peer({"48-41000": 1}, at=self.now - 3 * 3600)               # the mini went away hours ago
+        self.peer({"48-41001": 1}, host="stranger", user=99)              # not this user's computer
+        self.peer({"48-41002": 1}, name="mini.sync-conflict-20261218-1.json")
+        ks = [self.flag(10 + i, t) for i, t in enumerate(("48-41000", "48-41001", "48-41002"))]
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual([self.items()[k]["target"] for k in ks], ["dj_iris"] * 3)
+
+    def test_newest_session_wins_when_both_computers_run_one(self):
+        L.register("dj_48-5_a/local", "s-a", os.getpid())
+        mine = L.read_state()["sessions_seen"]["dj_48-5_a/local"]["at"]
+        self.peer({"48-5": mine + 60})
+        k = self.flag(20, "48-5")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+        self.peer({"48-5": mine - 60})
+        k2 = self.flag(21, "48-5")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k2]["target"], "dj_48-5_a/local")
+
+    def test_new_flag_waits_for_the_other_computer_before_the_fallback(self):
+        self.peer({"48-1000": 1})
+        on = L.time.strftime("%Y-%m-%d %H:%M:%S", L.time.localtime(self.now - 10))
+        self.dj.flags.append({"id": 30, "chat_name": "c", "action_required": 7, "action_required_on": on,
+                              "task_context": {"task_id": "48-7"},
+                              "last_agent_message": {"message": "x", "created_on": on}})
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items(), {})                                  # within the grace: not yet
+        L.poll_flags(self.cfg, self.dj, now=self.now + 120)
+        self.assertEqual(list(self.items().values())[0]["target"], "dj_iris")
+
+    def test_alone_there_is_no_grace(self):
+        on = L.time.strftime("%Y-%m-%d %H:%M:%S", L.time.localtime(self.now - 10))
+        self.dj.flags.append({"id": 31, "chat_name": "c", "action_required": 7, "action_required_on": on,
+                              "task_context": {"task_id": "48-7"},
+                              "last_agent_message": {"message": "x", "created_on": on}})
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(list(self.items().values())[0]["target"], "dj_iris")
+
+    def test_owner_going_away_hands_the_flag_to_the_fallback(self):
+        self.peer({"48-41000": 1})
+        k = self.flag(40, "48-41000")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+        self.peer({})                                                       # its session ended there
+        L.poll_flags(self.cfg, self.dj, now=self.now + 30)
+        self.assertEqual(self.items()[k]["target"], "dj_iris")
+        self.assertEqual(self.items()[k]["state"], "received")
+
+
+class TestClaimFile(MultiBase):
+    def path(self):
+        return Path(self.cfg["claims_dir"]) / "macbook.json"
+
+    def test_written_on_change_only_and_never_while_idle(self):
+        self.assertIsNone(L.publish_claims(self.cfg, now=self.now))        # no live sessions: nothing written
+        self.assertFalse(self.path().exists())
+        L.register("dj_48-5_a/local", "s-a", os.getpid())
+        L.register("dj_48-6_gone/local", "s-g", 999999)
+        b = L.publish_claims(self.cfg, now=self.now)
+        self.assertEqual(sorted(json.loads(self.path().read_text())["tasks"]), ["48-5"])
+        self.assertEqual(b["host"], "macbook")
+        self.assertIsNone(L.publish_claims(self.cfg, now=self.now + 60))   # unchanged: no write
+        self.assertIsNotNone(L.publish_claims(self.cfg, now=self.now + 601))   # re-stamped after 10 min
+
+    def test_daemon_pass_writes_nothing_to_devjock(self):
+        calls = []
+        dj = L.DevJock(self.cfg, transport=lambda tool, args: calls.append(tool) or {"items": []})
+        L.register("dj_48-5_a/local", "s-a", os.getpid())
+        for i in range(3):
+            L.daemon(self.cfg, dj, once=True)
+        self.assertEqual(set(calls), {"list_agent_sessions"})              # only the read of flagged chats
+        self.assertTrue(self.path().exists())
+
+    def test_my_own_file_is_not_a_peer(self):
+        L.register("dj_48-5_a/local", "s-a", os.getpid())
+        L.publish_claims(self.cfg, now=self.now)
+        self.assertEqual(L.read_peers(self.cfg, now=self.now), {})
+
+
+class TestReofferIgnored(MultiBase):
+    """Problem 3: a flag ignored because no session had registered is offered once one does."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["flag_default_session"] = None                             # the mini's config
+
+    def test_session_registering_gets_the_still_flagged_chat(self):
+        k = self.flag(50, "48-9")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+        self.live("dj_48-9_x/local", "s-x")
+        L.register("dj_48-9_x/local", "s-x", os.getpid(), self.cfg)       # what the session's hook does
+        self.assertEqual(self.items()[k]["state"], "received")
+        self.assertEqual([g[0] for g in L.claim("dj_48-9_x/local", "s-x")], [k])
+
+    def test_daemon_pass_reoffers_too(self):
+        k = self.flag(51, "48-9")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        L.register("dj_48-9_x/local", "s-x", os.getpid())                 # no cfg: the hook path skipped
+        L.poll_flags(self.cfg, self.dj, now=self.now + 30)
+        self.assertEqual(self.items()[k]["target"], "dj_48-9_x/local")
+
+    def test_cleared_flag_is_not_reoffered(self):
+        k = self.flag(52, "48-9")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.dj.flags = []                                                  # answered in DevJock meanwhile
+        L.poll_flags(self.cfg, self.dj, now=self.now + 30)
+        L.register("dj_48-9_x/local", "s-x", os.getpid(), self.cfg)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+
+    def test_other_session_does_not_take_it(self):
+        k = self.flag(53, "48-9")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        L.register("dj_48-10_y/local", "s-y", os.getpid(), self.cfg)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+
+
+class ProbeDJ(FakeDJ):
+    def __init__(self):
+        super().__init__()
+        self.meta, self.set_calls = {}, []
+
+    def head_chat(self, task, user_id=None):
+        return 41773
+
+    def chat_meta(self, chat_id):
+        f = next((f for f in self.flags if str(f["id"]) == str(chat_id)), None)
+        return dict(self.meta, action_required=f["action_required"] if f else None,
+                    action_required_on=f["action_required_on"] if f else None)
+
+    def set_flag(self, chat_id, user_id):
+        on = L.time.strftime("%Y-%m-%d %H:%M:%S")
+        self.set_calls.append(chat_id)
+        self.flags.append({"id": int(chat_id), "chat_name": "head", "action_required": user_id,
+                           "action_required_on": on, "task_context": {"task_id": "48-9"},
+                           "last_agent_message": {"message": "an old answer", "created_on": "2026-12-01 10:00:00"}})
+
+    def clear_flag(self, chat_id, flagged_on=None):
+        super().clear_flag(chat_id, flagged_on)
+        self.flags = [f for f in self.flags if str(f["id"]) != str(chat_id)]
+
+
+class CheckBase(MultiBase):
+    def setUp(self):
+        super().setUp()
+        self.dj = ProbeDJ()
+        self.name = "dj_48-9_x/local"
+        self.live(self.name, "s-x")
+        L.register(self.name, "s-x", os.getpid(), self.cfg)
+        with L.locked_state() as st:
+            st["daemon_seen"] = L.time.time()
+
+    def tick(self, _s):                                     # one daemon pass, then this session's waiter
+        L.poll_flags(self.cfg, self.dj)
+        L.claim(self.name, "s-x")
+
+
+class TestCheck(CheckBase):
+    """Item 2, on demand only (Rohi, 2026-12-18): is the listener up, and does this session get its head's messages."""
+
+    def test_local_only_touches_nothing(self):
+        r = L.check(self.cfg, self.name, probe=False, dj=self.dj)
+        self.assertTrue(r["ok"] and r["daemon_running"] and r["routes_here"])
+        self.assertEqual(self.dj.set_calls, [])
+
+    def test_daemon_down_is_reported(self):
+        with L.locked_state() as st:
+            st["daemon_seen"] = L.time.time() - 3600
+        r = L.check(self.cfg, self.name, dj=self.dj)
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["daemon_running"])
+        self.assertEqual(self.dj.set_calls, [])
+
+    def test_round_trip_cleans_up_and_never_wakes_the_model(self):
+        r = L.check(self.cfg, self.name, dj=self.dj, wait=20, sleep=self.tick)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["daemon_picked_up"] and r["session_received"])
+        self.assertEqual(r["routed_to"], self.name)
+        self.assertEqual(self.dj.flags, [])                                 # the flag is cleared again
+        self.assertEqual(self.dj.cleared, ["41773"])
+        self.assertEqual(self.dj.replies + self.dj.posts, [])               # nothing posted in the chat
+        self.assertEqual(L.live_probes(L.read_state(), L.time.time()),
+                         [f"41773@{L.read_state()['probes']['41773']['on']}"])   # only that one flag stays marked
+        self.assertEqual(L.claim(self.name, "s-x"), [])
+        L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
+        self.assertEqual(self.dj.replies, [])
+        self.assertNotIn("41773", json.loads((Path(self.cfg["claims_dir"]) / "macbook.json").read_text())["probes"])
+
+    def test_no_waiter_is_reported_and_flag_still_cleared(self):
+        r = L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=lambda s: L.poll_flags(self.cfg, self.dj))
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["daemon_picked_up"])
+        self.assertIn("waiter", r["why"])
+        self.assertEqual(self.dj.flags, [])
+        self.assertTrue(all(it["state"] != "received" for it in self.items().values()))
+
+    def test_already_flagged_or_busy_chat_is_not_probed(self):
+        self.dj.flags.append({"id": 41773, "action_required": 7, "action_required_on": "2026-12-18 09:00:00"})
+        r = L.check(self.cfg, self.name, dj=self.dj)
+        self.assertIn("already flagged", r["why"])
+        self.dj.flags = []
+        self.dj.meta = {"running_turn": 123}
+        r = L.check(self.cfg, self.name, dj=self.dj)
+        self.assertIn("middle of a turn", r["why"])
+        self.assertEqual(self.dj.set_calls, [])
+
+    def test_the_other_computer_skips_the_probe(self):
+        self.peer({"48-9": 1}, probes=["41773"])                           # the mini is setting a probe on 41773
+        self.cfg["flag_default_session"] = "dj_iris"
+        self.dj.set_flag(41773, 7)
+        L.poll_flags(self.cfg, self.dj, now=L.time.time() + L.ASK_WAIT + 60)   # even after the ask wait
+        self.assertEqual([it for it in self.items().values() if it.get("chat_id") == "41773"], [])
+
+    def test_session_not_routed_here_is_reported(self):
+        r = L.check(self.cfg, "scratch", dj=self.dj)
+        self.assertFalse(r["routes_here"])
+        self.assertEqual(self.dj.set_calls, [])
+
+
+class TestProbeSafety(CheckBase):
+    """Lindy's mini test of PR 22: a probe reached a model through 1.10.0 hooks, and a delivery was not seen."""
+
+    def old_claim(self, name, sid):
+        """The 1.10.0 claim(): takes `received` items for the session; a flag item becomes `acked`."""
+        got = []
+        with L.locked_state() as st:
+            for k, it in st["items"].items():
+                if it.get("state") == "received" and it.get("target") == name:
+                    it.update(state="acked", delivered_to=sid)
+                    got.append(k)
+        return got
+
+    def test_old_hooks_are_refused_before_any_flag(self):
+        with L.locked_state() as st:                                        # 1.10.0 register(): no "hooks"
+            st["sessions_seen"][self.name] = {"sid": "s-x", "pid": os.getpid(), "at": L.time.time()}
+        r = L.check(self.cfg, self.name, dj=self.dj)
+        self.assertFalse(r["ok"])
+        self.assertIn("older than 1.11.0", r["why"])
+        self.assertEqual(self.dj.set_calls, [])
+        self.assertTrue(L.check(self.cfg, self.name, probe=False, dj=self.dj)["ok"])
+        L.register(self.name, "s-x", os.getpid(), self.cfg)                # the new hooks re-register it
+        self.assertEqual(L.read_state()["sessions_seen"][self.name]["hooks"], L.HOOKS_PROTOCOL)
+
+    def test_no_hook_version_can_take_a_probe_as_a_hand_off(self):
+        seen = []
+
+        def tick(_s):
+            L.poll_flags(self.cfg, self.dj)
+            seen.extend(self.old_claim(self.name, "s-x"))                   # a 1.10.0 waiter on the same state
+            with mock.patch("sys.stdout", new=io.StringIO()) as out:
+                L.pending()
+            seen.extend(out.getvalue().splitlines())
+        r = L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=tick)
+        self.assertEqual(seen, [])                                          # never claimable, never pending
+        self.assertTrue(r["daemon_picked_up"])
+        probe = [it for it in self.items().values() if it.get("probe")]
+        self.assertEqual([it["text"] for it in probe], [L.PROBE_TEXT])     # not the chat's real last message
+        self.assertNotIn("an old answer", json.dumps(self.items()))
+
+    def test_delivery_seen_whatever_state_the_waiter_sets(self):
+        def tick(_s):
+            L.poll_flags(self.cfg, self.dj)
+            with L.locked_state() as st:
+                for it in st["items"].values():
+                    if it.get("state") == "probe":
+                        it.update(state="acked", delivered_to="s-x")
+        self.assertTrue(L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=tick)["session_received"])
+
+    def test_real_flag_after_a_probe_on_the_same_chat_is_a_hand_off(self):
+        L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=self.tick)
+        self.dj.flags.append({"id": 41773, "chat_name": "head", "action_required": 7,
+                              "action_required_on": "2030-01-01 10:00:00", "task_context": {"task_id": "48-9"},
+                              "last_agent_message": {"message": "real ask", "created_on": "2030-01-01 10:00:05"}})
+        L.poll_flags(self.cfg, self.dj)
+        real = [it for it in self.items().values() if it.get("text") == "real ask"]
+        self.assertEqual([it["state"] for it in real], ["received"])
+        self.assertFalse(real[0].get("probe"))
