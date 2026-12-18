@@ -37,6 +37,9 @@ class FakeDJ:
     def flagged_chats(self, user_id):
         return list(self.flags)
 
+    def last_turn(self, chat_id):
+        return getattr(self, "turns", {}).get(str(chat_id), "")
+
     def reply_chat(self, chat_id, workspace_id, text, timeout=600):
         if self.fail:
             raise L.DevJockError("down")
@@ -729,3 +732,25 @@ class TestReviewFixes20(Base):
 
     def test_tell_keys_are_unique(self):
         self.assertNotEqual(L.tell("dj_main", "a"), L.tell("dj_main", "b"))
+
+
+class TestWholeTurn(Base):
+    """The hand-off carries the agent's whole last turn, not only its last message."""
+
+    def test_question_before_waiting_line_is_delivered(self):
+        self.dj.flags.append({"id": 900, "chat_name": "c", "action_required": 7, "action_required_on": "2026-12-17 08:59:33",
+                              "workspace_id": 48, "task_context": {"task_id": "48-1"},
+                              "last_agent_message": {"message": "Waiting for its answer.", "truncated": "False",
+                                                     "created_on": "2026-12-17 08:59:40"}})
+        self.dj.turns = {"900": "To my local session: how many listener tests pass?\n\nWaiting for its answer."}
+        L.poll_flags(self.cfg, self.dj, now=L._epoch("2026-12-17 08:59:50"))
+        k = "chat:900@2026-12-17T08:59:33"
+        self.assertIn("how many listener tests pass", self.items()[k]["text"])
+
+    def test_falls_back_to_last_message(self):
+        self.dj.flags.append({"id": 901, "chat_name": "c", "action_required": 7, "action_required_on": "2026-12-17 08:59:33",
+                              "workspace_id": 48, "task_context": {"task_id": "48-1"},
+                              "last_agent_message": {"message": "only this", "truncated": "False",
+                                                     "created_on": "2026-12-17 08:59:40"}})
+        L.poll_flags(self.cfg, self.dj, now=L._epoch("2026-12-17 08:59:50"))
+        self.assertEqual(self.items()["chat:901@2026-12-17T08:59:33"]["text"], "only this")

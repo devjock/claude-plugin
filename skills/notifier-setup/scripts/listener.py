@@ -260,6 +260,21 @@ class DevJock:
         rows = (r.get("items") or []) if isinstance(r, dict) else (r if isinstance(r, list) else [])
         return [c for c in rows if isinstance(c, dict) and str(c.get("action_required") or "") == str(user_id)]
 
+    def last_turn(self, chat_id):
+        """The agent's whole last turn: every text it wrote after the newest user message, oldest first. An agent
+        often asks its question, flags the chat, then ends with "waiting for the answer"; the last message alone
+        loses the question (2026-12-16, 2026-12-17)."""
+        r = self.call("list_agent_session_messages", {"chat_id": int(chat_id), "include_body": 1,
+                                                      "sort_dir": "desc", "page_size": 30, "page": 1})
+        out = []
+        for m in (r.get("messages") or []) if isinstance(r, dict) else []:
+            kind = (m.get("role") or {}).get("type")
+            if kind == "user":
+                break
+            if kind == "ai" and (m.get("message") or "").strip():
+                out.append(m["message"].strip())
+        return "\n\n".join(reversed(out))
+
     def reply_chat(self, chat_id, workspace_id, text, timeout=600):
         """Post the answer into the flagged chat as the user. That clears the flag and gives the agent its turn."""
         return self.call("chat_with_agent", {
@@ -552,7 +567,10 @@ def poll_flags(cfg, dj, now=None):
             flagged, said = _epoch(c.get("action_required_on")), _epoch(last.get("created_on"))
             if flagged and (not said or said < flagged) and now - flagged < ASK_WAIT:
                 continue
-            text = (last.get("message") or "").strip() or "No agent message came with the flag; open the chat."
+            text = ""
+            with contextlib.suppress(Exception):
+                text = dj.last_turn(cid)
+            text = text or (last.get("message") or "").strip() or "No agent message came with the flag; open the chat."
             if str(last.get("truncated")).lower() == "true":
                 text += f"\n(message cut; the rest is in chat c{cid})"
             target = session_for_task(cfg, task, st)
