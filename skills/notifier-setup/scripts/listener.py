@@ -78,7 +78,9 @@ DEFAULTS = {
     "devjock_env": "production",
 }
 MCP_URLS = {"production": "https://tasks-mcp.devjock.com/mcp/", "proto": "https://tasks-mcp.devjockproto.com/mcp/"}
-PROBE_SECONDS = 600                  # a `check` probe on a chat is honoured this long
+PROBE_SECONDS = 600                  # a `check` probe on a chat is honoured this long (also after it ends)
+HOOKS_PROTOCOL = 2                   # hooks that know `probe` items (1.11.0). Older hooks register without it.
+PROBE_TEXT = "Listener self-check probe. Not a hand-off; no action needed."
 WAIT_POLL = 2.0
 WAIT_MAX = 23 * 3600
 
@@ -408,11 +410,12 @@ def register(name, sid, pid, cfg=None):
     if not name:
         return
     cur = (read_state().get("sessions_seen") or {}).get(name) or {}
-    if cur.get("sid") == sid and cur.get("pid") == pid:
+    if cur.get("sid") == sid and cur.get("pid") == pid and cur.get("hooks") == HOOKS_PROTOCOL:
         return
     with locked_state() as st:
         now = time.time()
-        st.setdefault("sessions_seen", {})[name] = {"sid": sid, "pid": pid, "at": now}
+        at = cur.get("at") if cur.get("sid") == sid and cur.get("pid") == pid else now   # same session: same age
+        st.setdefault("sessions_seen", {})[name] = {"sid": sid, "pid": pid, "at": at or now, "hooks": HOOKS_PROTOCOL}
         if cfg:
             reoffer_ignored(cfg, st, now, only_session=name)
 
@@ -461,7 +464,22 @@ def local_claims(cfg, st):
 
 
 def live_probes(st, now):
-    return sorted(c for c, p in (st.get("probes") or {}).items() if now - float(p.get("at") or 0) < PROBE_SECONDS)
+    """Probe marks: "<chat>@<flagged_on>" once the flag's time is known, "<chat>" while the check is still setting it.
+    A finished probe stays marked for PROBE_SECONDS by its flag time only, so a REAL flag set later on the same
+    chat is not mistaken for it."""
+    out = []
+    for c, p in (st.get("probes") or {}).items():
+        if now - float(p.get("at") or 0) >= PROBE_SECONDS:
+            continue
+        if p.get("on"):
+            out.append(f"{c}@{p['on']}")
+        elif not p.get("ended"):
+            out.append(str(c))
+    return sorted(out)
+
+
+def is_probe(cid, flagged_on, marks):
+    return str(cid) in marks or f"{cid}@{flagged_on}" in marks
 
 
 def publish_claims(cfg, now=None, force=False):
@@ -714,10 +732,18 @@ def poll_flags(cfg, dj, now=None):
             # The agent flags its chat DURING its turn; its ask is saved when the turn ends. Until then the last
             # message is the previous one (2026-12-15: the wrong text was delivered). Wait for it, up to ASK_WAIT.
             flagged, said = _epoch(c.get("action_required_on")), _epoch(last.get("created_on"))
-            probe = cid in st_probes                   # this computer's own `check` round trip
-            if not probe and any(cid in (p.get("probes") or []) for p in fresh_peers(st, now)):
+            probe = is_probe(cid, c.get("action_required_on"), st_probes)   # this computer's own `check`
+            if not probe and any(is_probe(cid, c.get("action_required_on"), p.get("probes") or [])
+                                 for p in fresh_peers(st, now)):
                 continue                               # another computer's `check` probe: not a hand-off
-            if not probe and flagged and (not said or said < flagged) and now - flagged < ASK_WAIT:
+            if flagged and (not said or said < flagged) and now - flagged < ASK_WAIT and not probe:
+                continue
+            if probe:                                  # never the chat's real message, and a state that no hook
+                target, _ = decide(cfg, task, st, now)   # of any version claims as a hand-off (only `received` is)
+                items[key] = {"state": "probe", "source": "flag", "probe": True, "chat_id": cid, "task": task,
+                              "target": target, "text": PROBE_TEXT, "received_at": now,
+                              "created_on": c.get("action_required_on")}
+                log(f"probe {key} ({task or 'no task'}) -> {target}")
                 continue
             text = (last.get("message") or "").strip() or "No agent message came with the flag; open the chat."
             if str(last.get("truncated")).lower() == "true":
@@ -725,14 +751,14 @@ def poll_flags(cfg, dj, now=None):
             target, why = decide(cfg, task, st, now)
             # Another computer listens too: give its claim file a moment to show a session that just came up there,
             # so the fallback does not grab a flag that session is about to own.
-            if (not probe and target and target == cfg.get("flag_default_session") and fresh_peers(st, now) and flagged
+            if (target and target == cfg.get("flag_default_session") and fresh_peers(st, now) and flagged
                     and now - flagged < float(cfg.get("fallback_grace_seconds") or 0)):
                 continue
             items[key] = {"state": "received" if target else "ignored", "source": "flag", "chat_id": cid,
                           "chat_name": c.get("chat_name"), "task": task, "target": target, "text": text,
                           "workspace_id": c.get("workspace_id") or tc.get("workspace_id"), "received_at": now,
                           "created_on": c.get("action_required_on"), "created_by": c.get("chat_name"),
-                          "still_flagged": True, "why": why, "probe": probe}
+                          "still_flagged": True, "why": why}
             log(f"{'received' if target else 'ignored'} {key} ({task or 'no task'}) -> {target}"
                 f"{f' ({why})' if why and not target else ''}: {short(text, 80)}")
             new += 1
@@ -751,7 +777,7 @@ def poll_flags(cfg, dj, now=None):
 
 def prune(st, now, keep_days=14):
     old = [k for k, v in st["items"].items()
-           if v.get("state") in ("done", "ignored", "seeded", "dismissed") and now - v.get("received_at", now) > keep_days * 86400]
+           if v.get("state") in ("done", "ignored", "seeded", "dismissed", "probe") and now - v.get("received_at", now) > keep_days * 86400]
     for k in old:
         del st["items"][k]
 
@@ -919,11 +945,13 @@ def claim(session_name, session_id, now=None):
     got = []
     with locked_state() as st:
         for key, it in sorted(st["items"].items(), key=lambda kv: kv[1].get("received_at", 0)):
+            if it.get("state") == "probe" and it.get("target") == session_name:
+                it.update(state="done", delivered_to=session_id, delivered_at=now)   # never shown to the model
+                log(f"probe {key} reached {session_name} ({session_id})")
+                continue
+            if it.get("probe"):                    # belt and braces: a probe is never a hand-off
+                continue
             if it.get("state") == "received" and it.get("target") == session_name:
-                if it.get("probe"):                # a `check` round trip: confirmed, never shown to the model
-                    it.update(state="done", delivered_to=session_id, delivered_at=now)
-                    log(f"probe {key} reached {session_name} ({session_id})")
-                    continue
                 it.update(state="done" if it.get("fyi") else ("acked" if it.get("source") == "flag" else "delivered"),
                           delivered_to=session_id, delivered_at=now)
                 got.append((key, dict(it)))
@@ -1306,6 +1334,13 @@ def check(cfg, session=None, chat=None, probe=True, dj=None, wait=120, sleep=tim
     if not probe or not out["daemon_running"] or not out["routes_here"]:
         out["ok"] = out["daemon_running"] and out["routes_here"] and not probe
         return out
+    hooks = ((st.get("sessions_seen") or {}).get(name) or {}).get("hooks") or 1
+    out["session_hooks"] = hooks
+    if hooks < HOOKS_PROTOCOL:
+        out["why"] = ("this session last registered with listener hooks older than 1.11.0, which cannot tell a "
+                      "probe from a hand-off; no round trip. Update the plugin on this computer and start a new "
+                      "session (or /clear), then check again. --no-probe works now.")
+        return out
     dj = dj or DevJock(cfg)
     user = me(cfg)
     chat = str(chat or dj.head_chat(task, user) or "")
@@ -1322,13 +1357,18 @@ def check(cfg, session=None, chat=None, probe=True, dj=None, wait=120, sleep=tim
         return out
     out["chat"] = chat
     with locked_state() as s2:
-        s2.setdefault("probes", {})[chat] = {"at": now, "session": name}
+        s2["probes"] = {c: p for c, p in (s2.get("probes") or {}).items() if now - float(p.get("at") or 0) < PROBE_SECONDS}
+        s2["probes"][chat] = {"at": now, "session": name}
     publish_claims(cfg, now, force=True)          # other computers see the probe before the flag exists
     flagged_on, key, set_ok = None, None, False
     try:
         dj.set_flag(chat, user)
         set_ok = True
         flagged_on = dj.chat_meta(chat).get("action_required_on")
+        if flagged_on:
+            with locked_state() as s2:
+                s2["probes"][chat]["on"] = flagged_on
+            publish_claims(cfg, clock(), force=True)
         t0 = clock()
         while clock() - t0 < wait:
             items = read_state()["items"]
@@ -1338,7 +1378,7 @@ def check(cfg, session=None, chat=None, probe=True, dj=None, wait=120, sleep=tim
                 key, it = hit[0]
                 out["daemon_picked_up"] = True
                 out["routed_to"] = it.get("target")
-                if it.get("state") == "done" and it.get("delivered_to"):
+                if it.get("delivered_to"):         # taken by this session's waiter (whatever state it set)
                     out["session_received"] = True
                     break
             sleep(2)
@@ -1349,9 +1389,10 @@ def check(cfg, session=None, chat=None, probe=True, dj=None, wait=120, sleep=tim
             if set_ok:
                 dj.clear_flag(chat, flagged_on)   # only our flag: a newer one set meanwhile is left alone
         with locked_state() as s2:
-            (s2.get("probes") or {}).pop(chat, None)
+            if chat in (s2.get("probes") or {}):   # kept for PROBE_SECONDS: a pass that read the flag before
+                s2["probes"][chat]["ended"] = clock()   # it was cleared still knows it is a probe
             for k, it in s2["items"].items():
-                if it.get("probe") and it.get("chat_id") == chat and it.get("state") == "received":
+                if it.get("probe") and it.get("chat_id") == chat and it.get("state") in ("probe", "received"):
                     it.update(state="dismissed", dismissed_at=clock())
         publish_claims(cfg, clock(), force=True)
     out["ok"] = out["session_received"]

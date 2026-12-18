@@ -907,9 +907,7 @@ class ProbeDJ(FakeDJ):
         self.flags = [f for f in self.flags if str(f["id"]) != str(chat_id)]
 
 
-class TestCheck(MultiBase):
-    """Item 2, on demand only (Rohi, 2026-12-18): is the listener up, and does this session get its head's messages."""
-
+class CheckBase(MultiBase):
     def setUp(self):
         super().setUp()
         self.dj = ProbeDJ()
@@ -922,6 +920,10 @@ class TestCheck(MultiBase):
     def tick(self, _s):                                     # one daemon pass, then this session's waiter
         L.poll_flags(self.cfg, self.dj)
         L.claim(self.name, "s-x")
+
+
+class TestCheck(CheckBase):
+    """Item 2, on demand only (Rohi, 2026-12-18): is the listener up, and does this session get its head's messages."""
 
     def test_local_only_touches_nothing(self):
         r = L.check(self.cfg, self.name, probe=False, dj=self.dj)
@@ -944,11 +946,12 @@ class TestCheck(MultiBase):
         self.assertEqual(self.dj.flags, [])                                 # the flag is cleared again
         self.assertEqual(self.dj.cleared, ["41773"])
         self.assertEqual(self.dj.replies + self.dj.posts, [])               # nothing posted in the chat
-        self.assertEqual(L.read_state().get("probes"), {})
+        self.assertEqual(L.live_probes(L.read_state(), L.time.time()),
+                         [f"41773@{L.read_state()['probes']['41773']['on']}"])   # only that one flag stays marked
         self.assertEqual(L.claim(self.name, "s-x"), [])
         L.flush(self.cfg, self.dj, now=L.time.time() + 3600)
         self.assertEqual(self.dj.replies, [])
-        self.assertEqual(json.loads((Path(self.cfg["claims_dir"]) / "macbook.json").read_text())["probes"], [])
+        self.assertNotIn("41773", json.loads((Path(self.cfg["claims_dir"]) / "macbook.json").read_text())["probes"])
 
     def test_no_waiter_is_reported_and_flag_still_cleared(self):
         r = L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=lambda s: L.poll_flags(self.cfg, self.dj))
@@ -969,7 +972,7 @@ class TestCheck(MultiBase):
         self.assertEqual(self.dj.set_calls, [])
 
     def test_the_other_computer_skips_the_probe(self):
-        self.peer({"48-9": 1}, probes=["41773"])                           # the mini is probing chat 41773
+        self.peer({"48-9": 1}, probes=["41773"])                           # the mini is setting a probe on 41773
         self.cfg["flag_default_session"] = "dj_iris"
         self.dj.set_flag(41773, 7)
         L.poll_flags(self.cfg, self.dj, now=L.time.time() + L.ASK_WAIT + 60)   # even after the ask wait
@@ -979,3 +982,63 @@ class TestCheck(MultiBase):
         r = L.check(self.cfg, "scratch", dj=self.dj)
         self.assertFalse(r["routes_here"])
         self.assertEqual(self.dj.set_calls, [])
+
+
+class TestProbeSafety(CheckBase):
+    """Lindy's mini test of PR 22: a probe reached a model through 1.10.0 hooks, and a delivery was not seen."""
+
+    def old_claim(self, name, sid):
+        """The 1.10.0 claim(): takes `received` items for the session; a flag item becomes `acked`."""
+        got = []
+        with L.locked_state() as st:
+            for k, it in st["items"].items():
+                if it.get("state") == "received" and it.get("target") == name:
+                    it.update(state="acked", delivered_to=sid)
+                    got.append(k)
+        return got
+
+    def test_old_hooks_are_refused_before_any_flag(self):
+        with L.locked_state() as st:                                        # 1.10.0 register(): no "hooks"
+            st["sessions_seen"][self.name] = {"sid": "s-x", "pid": os.getpid(), "at": L.time.time()}
+        r = L.check(self.cfg, self.name, dj=self.dj)
+        self.assertFalse(r["ok"])
+        self.assertIn("older than 1.11.0", r["why"])
+        self.assertEqual(self.dj.set_calls, [])
+        self.assertTrue(L.check(self.cfg, self.name, probe=False, dj=self.dj)["ok"])
+        L.register(self.name, "s-x", os.getpid(), self.cfg)                # the new hooks re-register it
+        self.assertEqual(L.read_state()["sessions_seen"][self.name]["hooks"], L.HOOKS_PROTOCOL)
+
+    def test_no_hook_version_can_take_a_probe_as_a_hand_off(self):
+        seen = []
+
+        def tick(_s):
+            L.poll_flags(self.cfg, self.dj)
+            seen.extend(self.old_claim(self.name, "s-x"))                   # a 1.10.0 waiter on the same state
+            with mock.patch("sys.stdout", new=io.StringIO()) as out:
+                L.pending()
+            seen.extend(out.getvalue().splitlines())
+        r = L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=tick)
+        self.assertEqual(seen, [])                                          # never claimable, never pending
+        self.assertTrue(r["daemon_picked_up"])
+        probe = [it for it in self.items().values() if it.get("probe")]
+        self.assertEqual([it["text"] for it in probe], [L.PROBE_TEXT])     # not the chat's real last message
+        self.assertNotIn("an old answer", json.dumps(self.items()))
+
+    def test_delivery_seen_whatever_state_the_waiter_sets(self):
+        def tick(_s):
+            L.poll_flags(self.cfg, self.dj)
+            with L.locked_state() as st:
+                for it in st["items"].values():
+                    if it.get("state") == "probe":
+                        it.update(state="acked", delivered_to="s-x")
+        self.assertTrue(L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=tick)["session_received"])
+
+    def test_real_flag_after_a_probe_on_the_same_chat_is_a_hand_off(self):
+        L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=self.tick)
+        self.dj.flags.append({"id": 41773, "chat_name": "head", "action_required": 7,
+                              "action_required_on": "2030-01-01 10:00:00", "task_context": {"task_id": "48-9"},
+                              "last_agent_message": {"message": "real ask", "created_on": "2030-01-01 10:00:05"}})
+        L.poll_flags(self.cfg, self.dj)
+        real = [it for it in self.items().values() if it.get("text") == "real ask"]
+        self.assertEqual([it["state"] for it in real], ["received"])
+        self.assertFalse(real[0].get("probe"))

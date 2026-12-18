@@ -88,7 +88,10 @@ launchd agent and the daemon's last pass, that flags on this session's task are 
 makes one real round trip: it flags the head chat of the session's task (or `--chat <id>`) for the user, waits for
 the daemon to pick the flag up from DevJock and for this session's waiter to take it, then clears the flag. Nothing
 is posted in the chat and the probe is never shown to the model. It does not probe a chat that is already flagged or
-in the middle of a turn. `--no-probe` does the local checks only and touches nothing in DevJock. Nothing runs on a
+in the middle of a turn, and it refuses the round trip when the session's hooks are older than 1.11.0 (they cannot
+tell a probe from a hand-off): update the plugin and start a new session first. A probe carries a fixed text, never
+the chat's message, and is in a state no hook version hands to a model. `--no-probe` does the local checks only and
+touches nothing in DevJock. Nothing runs on a
 timer; a session that is working reports when it is done, through its normal answer.
 
 `python3 L status` (config, whether the agent is loaded, last pass, counts by state), `python3 L pending`
