@@ -2,6 +2,7 @@
 
 No network: DevJock is a fake transport; the session registry is a temp folder."""
 import io
+import contextlib
 import json
 import os
 import sys
@@ -310,10 +311,6 @@ class TestStartAndInstall(Base):
                          ("48-42505", 48, {"iris": "dj_iris"}, ["me"]))
         with self.assertRaises(SystemExit):
             L.main(["setup", "--task", "51-150; rm"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestReviewFixes(Base):
@@ -784,6 +781,25 @@ class TestNoDuplicatesAcrossComputers(MultiBase):
         L.poll_flags(self.cfg, self.dj, now=self.now)
         self.assertEqual(self.items()[k2]["target"], "dj_48-5_a/local")
 
+    def test_undelivered_item_is_released_when_its_session_closed(self):
+        """2026-12-19, c31698: offered to a session here that closed at once; the mini then delivered it."""
+        self.cfg["flag_default_session"] = None
+        self.live("dj_48-5_a/local", "s-a")
+        L.register("dj_48-5_a/local", "s-a", os.getpid(), self.cfg)
+        k = self.flag(22, "48-5")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k]["state"], "received")
+        with L.locked_state() as st:
+            st["sessions_seen"].clear()                                      # it closed before taking the item
+        self.peer({"48-5": self.now})
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+        self.assertEqual(L.claim("dj_48-5_a/local", "s-b"), [])              # never a second delivery
+        (Path(self.cfg["claims_dir"]) / "mini.json").unlink()                # nothing is lost: it comes back
+        L.register("dj_48-5_a/local", "s-b", os.getpid(), self.cfg)
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(L.claim("dj_48-5_a/local", "s-b")[0][0], k)
+
     def test_new_flag_waits_for_the_other_computer_before_the_fallback(self):
         self.peer({"48-1000": 1})
         on = L.time.strftime("%Y-%m-%d %H:%M:%S", L.time.localtime(self.now - 10))
@@ -953,6 +969,33 @@ class TestCheck(CheckBase):
         self.assertEqual(self.dj.replies, [])
         self.assertNotIn("41773", json.loads((Path(self.cfg["claims_dir"]) / "macbook.json").read_text())["probes"])
 
+    def test_failed_read_never_clears_a_real_flag(self):
+        real, n = self.dj.chat_meta, []
+
+        def meta(chat):                                                      # the read right after set_flag fails
+            n.append(1)
+            if len(n) == 2:
+                raise OSError("down")
+            return real(chat)
+        self.dj.chat_meta = meta
+        with contextlib.suppress(OSError):
+            L.check(self.cfg, self.name, dj=self.dj, wait=4, sleep=self.tick)
+        self.assertEqual(self.dj.cleared, ["41773"])                         # its own flag is still cleaned up
+
+        n.clear()
+        self.dj.cleared, self.dj.flags = [], []
+        later = L.time.strftime("%Y-%m-%d %H:%M:%S", L.time.localtime(L.time.time() + 3600))
+
+        def meta2(chat):
+            n.append(1)
+            if len(n) == 2:
+                raise OSError("down")
+            return {} if len(n) == 1 else {"action_required": 7, "action_required_on": later}   # flagged again since
+        self.dj.chat_meta = meta2
+        with contextlib.suppress(OSError):
+            L.check(self.cfg, self.name, dj=self.dj, wait=4, sleep=self.tick)
+        self.assertEqual(self.dj.cleared, [])
+
     def test_no_waiter_is_reported_and_flag_still_cleared(self):
         r = L.check(self.cfg, self.name, dj=self.dj, wait=6, sleep=lambda s: L.poll_flags(self.cfg, self.dj))
         self.assertFalse(r["ok"])
@@ -1042,3 +1085,7 @@ class TestProbeSafety(CheckBase):
         real = [it for it in self.items().values() if it.get("text") == "real ask"]
         self.assertEqual([it["state"] for it in real], ["received"])
         self.assertFalse(real[0].get("probe"))
+
+
+if __name__ == "__main__":
+    unittest.main()
