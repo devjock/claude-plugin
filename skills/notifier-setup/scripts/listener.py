@@ -774,9 +774,9 @@ def poll_flags(cfg, dj, now=None):
                 # Its session closed before taking it: let go, so it is not delivered here after another computer
                 # delivered it (2026-12-19). reoffer_ignored gives it back if a session for the task returns.
                 target, why = decide(cfg, it.get("task") or "", st, now)
-                if not target:
+                if target != it.get("target"):     # reoffer_ignored below hands it to the new target, if any
                     it.update(state="ignored", target=None, why=why, still_flagged=True)
-                    log(f"released {key}: {why}")
+                    log(f"released {key}: {why or f'now goes to {target}'}")
         reoffer_ignored(cfg, st, now)
         st["daemon_seen"] = now
     return new
@@ -1370,7 +1370,7 @@ def check(cfg, session=None, chat=None, probe=True, dj=None, wait=120, sleep=tim
     flagged_on, key, set_ok = None, None, False
     try:
         dj.set_flag(chat, user)
-        set_ok, set_at = True, clock()
+        set_ok = True
         flagged_on = dj.chat_meta(chat).get("action_required_on")
         if flagged_on:
             with locked_state() as s2:
@@ -1393,14 +1393,11 @@ def check(cfg, session=None, chat=None, probe=True, dj=None, wait=120, sleep=tim
         out.setdefault("session_received", False)
     finally:
         with contextlib.suppress(Exception):
-            if set_ok and not flagged_on:         # the first read failed: find out which flag is there now
-                on = dj.chat_meta(chat).get("action_required_on")
-                if on and _epoch(on) <= set_at + 5:
-                    flagged_on = on
             if set_ok and flagged_on:
                 dj.clear_flag(chat, flagged_on)   # only our flag: a newer one set meanwhile is left alone
             elif set_ok:
-                out["flag_left"] = f"could not tell whether the flag on c{chat} is the check's own; not cleared"
+                out["flag_left"] = f"the flag on c{chat} could not be confirmed as the check's own; clear it by hand"
+                log(f"check: {out['flag_left']}")
         with locked_state() as s2:
             if chat in (s2.get("probes") or {}):   # kept for PROBE_SECONDS: a pass that read the flag before
                 s2["probes"][chat]["ended"] = clock()   # it was cleared still knows it is a probe

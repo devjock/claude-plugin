@@ -800,6 +800,18 @@ class TestNoDuplicatesAcrossComputers(MultiBase):
         L.poll_flags(self.cfg, self.dj, now=self.now)
         self.assertEqual(L.claim("dj_48-5_a/local", "s-b")[0][0], k)
 
+    def test_undelivered_item_moves_to_the_fallback_when_its_session_closed(self):
+        self.live("dj_48-5_a/local", "s-a")
+        L.register("dj_48-5_a/local", "s-a", os.getpid(), self.cfg)
+        k = self.flag(23, "48-5")
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(self.items()[k]["target"], "dj_48-5_a/local")
+        with L.locked_state() as st:
+            st["sessions_seen"].clear()
+        L.poll_flags(self.cfg, self.dj, now=self.now)
+        self.assertEqual(L.claim("dj_iris", "s-i")[0][0], k)
+        self.assertEqual(L.claim("dj_48-5_a/local", "s-b"), [])
+
     def test_new_flag_waits_for_the_other_computer_before_the_fallback(self):
         self.peer({"48-1000": 1})
         on = L.time.strftime("%Y-%m-%d %H:%M:%S", L.time.localtime(self.now - 10))
@@ -969,7 +981,7 @@ class TestCheck(CheckBase):
         self.assertEqual(self.dj.replies, [])
         self.assertNotIn("41773", json.loads((Path(self.cfg["claims_dir"]) / "macbook.json").read_text())["probes"])
 
-    def test_failed_read_never_clears_a_real_flag(self):
+    def test_failed_read_never_clears_a_flag_it_cannot_confirm(self):
         real, n = self.dj.chat_meta, []
 
         def meta(chat):                                                      # the read right after set_flag fails
@@ -978,20 +990,6 @@ class TestCheck(CheckBase):
                 raise OSError("down")
             return real(chat)
         self.dj.chat_meta = meta
-        with contextlib.suppress(OSError):
-            L.check(self.cfg, self.name, dj=self.dj, wait=4, sleep=self.tick)
-        self.assertEqual(self.dj.cleared, ["41773"])                         # its own flag is still cleaned up
-
-        n.clear()
-        self.dj.cleared, self.dj.flags = [], []
-        later = L.time.strftime("%Y-%m-%d %H:%M:%S", L.time.localtime(L.time.time() + 3600))
-
-        def meta2(chat):
-            n.append(1)
-            if len(n) == 2:
-                raise OSError("down")
-            return {} if len(n) == 1 else {"action_required": 7, "action_required_on": later}   # flagged again since
-        self.dj.chat_meta = meta2
         with contextlib.suppress(OSError):
             L.check(self.cfg, self.name, dj=self.dj, wait=4, sleep=self.tick)
         self.assertEqual(self.dj.cleared, [])
