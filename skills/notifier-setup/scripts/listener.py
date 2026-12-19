@@ -41,6 +41,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -152,6 +153,19 @@ class DevJockError(Exception):
     pass
 
 
+BUSY = re.compile(r"429 Client Error|HTTP Error 429|\[429\]|\bHTTP 429\b|Too Many (Requests|Attempts)", re.I)
+REFRESH_TIMEOUT = 30
+TIMEOUTS = (TimeoutError, socket.timeout)        # distinct classes on Python 3.9 (macOS /usr/bin/python3)
+
+
+def busy(tool):
+    return DevJockError(f"DevJock is busy (too many requests) during {tool}")
+
+
+def no_answer(tool, timeout):
+    return DevJockError(f"DevJock did not answer {tool} within {timeout}s")
+
+
 def _plugin_lib():
     """skills/lib next to this file in the plugin, or the copy beside it in bin/."""
     here = Path(__file__).resolve().parent
@@ -177,14 +191,39 @@ class DevJock:
         os.environ.setdefault("DEVJOCK_ENV", self.cfg.get("devjock_env") or "production")
         sys.path.insert(0, str(lib))
         import authorize_devjock_api as auth
-        saved = auth._load_tokens() or {}
+        try:
+            saved = auth._load_tokens() or {}
+        except Exception as e:  # noqa: BLE001  (keychain locked, unreadable or corrupt sign-in)
+            raise DevJockError(f"cannot read the DevJock sign-in ({type(e).__name__}); say \"Initialize DevJock\" "
+                               "in Claude Code once") from None
         if not saved:
             raise DevJockError("not signed in to DevJock; say \"Initialize DevJock\" in Claude Code once")
         if not refresh:
             return saved.get("access_token", "")
         if not (saved.get("refresh_token") and saved.get("client_id")):
             raise DevJockError("DevJock sign-in expired and cannot refresh; say \"Initialize DevJock\" once")
-        tok = auth._refresh_token(saved["refresh_token"], saved["client_id"])
+        old = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(REFRESH_TIMEOUT)    # the shared auth library's urlopen has no timeout of its own
+        try:
+            tok = auth._refresh_token(saved["refresh_token"], saved["client_id"])
+        except TIMEOUTS:
+            raise no_answer("sign-in refresh", REFRESH_TIMEOUT) from None
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise busy("sign-in refresh") from None
+            raise DevJockError(f"DevJock sign-in could not be refreshed (HTTP {e.code}); say \"Initialize DevJock\" "
+                               "once") from None
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, TIMEOUTS):
+                raise no_answer("sign-in refresh", REFRESH_TIMEOUT) from None
+            raise DevJockError(f"sign-in refresh: DevJock unreachable ({e.reason})") from None
+        except Exception as e:  # noqa: BLE001
+            if BUSY.search(str(e)):
+                raise busy("sign-in refresh") from None
+            raise DevJockError(f"DevJock sign-in could not be refreshed ({str(e)[:120]}); say \"Initialize DevJock\" "
+                               "once") from None
+        finally:
+            socket.setdefaulttimeout(old)
         # The refresh reply may omit client_id or the refresh token; keep them so the next refresh works.
         fresh = auth._load_tokens() or {}
         for k in ("client_id", "refresh_token"):
@@ -198,9 +237,13 @@ class DevJock:
             return self._token
         a = self.cfg.get("auth") or "oauth"
         if isinstance(a, dict) and a.get("keychain_service"):
-            self._token = subprocess.run(["/usr/bin/security", "find-generic-password", "-s",
-                                          a["keychain_service"], "-w"], capture_output=True, text=True,
-                                         timeout=20).stdout.strip()
+            try:
+                self._token = subprocess.run(["/usr/bin/security", "find-generic-password", "-s",
+                                              a["keychain_service"], "-w"], capture_output=True, text=True,
+                                             timeout=20).stdout.strip()
+            except (OSError, subprocess.SubprocessError) as e:
+                raise DevJockError(f"cannot read keychain service {a['keychain_service']!r} "
+                                   f"({type(e).__name__}); is the keychain locked?") from None
             if not self._token:
                 raise DevJockError(f"no key in keychain service {a['keychain_service']!r}")
         else:
@@ -216,9 +259,15 @@ class DevJock:
             except urllib.error.HTTPError as e:
                 if e.code == 401 and attempt == 0:
                     continue
-                raise DevJockError(f"{tool}: HTTP {e.code}")
+                if e.code == 429:
+                    raise busy(tool) from None
+                raise DevJockError(f"{tool}: HTTP {e.code}") from None
             except urllib.error.URLError as e:
-                raise DevJockError(f"{tool}: unreachable ({e.reason})")
+                if isinstance(e.reason, TIMEOUTS):
+                    raise no_answer(tool, timeout) from None
+                raise DevJockError(f"{tool}: DevJock unreachable ({e.reason})") from None
+            except TIMEOUTS:
+                raise no_answer(tool, timeout) from None
         raise DevJockError(f"{tool}: unauthorized")
 
     def _call_once(self, tool, args, timeout, token):
@@ -235,10 +284,14 @@ class DevJock:
                 payload = line[5:].strip()
         msg = json.loads(payload or raw)
         if "error" in msg:
+            if BUSY.search(str(msg["error"])):
+                raise busy(tool)
             raise DevJockError(f"{tool}: {str(msg['error'])[:300]}")
         res = msg.get("result") or {}
         text = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
         if res.get("isError") or re.match(r"\s*(\[\d{3}\]|\d{3} Client Error|Error\b)", text) or "Too Many Attempts" in text[:200]:
+            if BUSY.search(text[:300]):
+                raise busy(tool)
             raise DevJockError(f"{tool}: {text[:300]}")
         try:
             return json.loads(text)
@@ -1499,6 +1552,13 @@ def main(argv=None):
     cfg = load_config()
     if not cfg or not cfg.get("handoff_task"):
         raise SystemExit(f"no config at {home() / 'config.json'}; run `setup` first")
+    try:
+        run(a, cfg)
+    except DevJockError as e:                      # one plain sentence, never a traceback (48-42607)
+        raise SystemExit(f"listener {a.cmd}: {e}") from None
+
+
+def run(a, cfg):
     if a.cmd == "install":
         print(f"installed {install(a.label)}")
     elif a.cmd == "daemon":

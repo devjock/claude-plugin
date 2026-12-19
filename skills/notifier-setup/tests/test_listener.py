@@ -1085,5 +1085,123 @@ class TestProbeSafety(CheckBase):
         self.assertFalse(real[0].get("probe"))
 
 
+class TestPlainErrors(unittest.TestCase):
+    """48-42607: DevJock busy (429), no answer, and unreadable sign-ins are one plain sentence, never a traceback."""
+
+    def dj(self):
+        d = L.DevJock({"auth": {"keychain_service": "x"}})
+        d._token = "t"
+        return d
+
+    def raising(self, exc):
+        return mock.patch.object(L.urllib.request, "urlopen", side_effect=exc)
+
+    def test_http_429_is_busy(self):
+        e = L.urllib.error.HTTPError("u", 429, "Too Many Requests", {}, None)
+        with self.raising(e), self.assertRaises(L.DevJockError) as c:
+            self.dj().call("list_agent_sessions", {})
+        self.assertIn("DevJock is busy", str(c.exception))
+        self.assertIsNone(c.exception.__cause__)
+
+    def test_429_inside_tool_text_is_busy(self):
+        body = json.dumps({"result": {"isError": True, "content": [{"type": "text", "text":
+               "Error calling tool 'list_agent_sessions': 429 Client Error: Too Many Requests for url: x"}]}})
+        r = mock.MagicMock()
+        r.__enter__.return_value.read.return_value = body.encode()
+        with mock.patch.object(L.urllib.request, "urlopen", return_value=r), self.assertRaises(L.DevJockError) as c:
+            self.dj().call("list_agent_sessions", {})
+        self.assertEqual(str(c.exception),
+                         "DevJock is busy (too many requests) during list_agent_sessions")
+
+    def test_timeout_is_no_answer(self):
+        import socket
+        for exc in (TimeoutError("timed out"), socket.timeout("timed out"),
+                    L.urllib.error.URLError(TimeoutError("timed out")), L.urllib.error.URLError(socket.timeout("t"))):
+            with self.raising(exc), self.assertRaises(L.DevJockError) as c:
+                self.dj().call("list_blog_posts", {}, timeout=7)
+            self.assertIn("did not answer list_blog_posts within 7s", str(c.exception))
+
+    def test_other_errors_keep_their_meaning(self):
+        e = L.urllib.error.HTTPError("u", 500, "boom", {}, None)
+        with self.raising(e), self.assertRaises(L.DevJockError) as c:
+            self.dj().call("t", {})
+        self.assertEqual(str(c.exception), "t: HTTP 500")
+
+    def test_unreadable_keychain_is_plain(self):
+        d = L.DevJock({"auth": {"keychain_service": "svc"}})
+        with mock.patch.object(L.subprocess, "run", side_effect=L.subprocess.TimeoutExpired("security", 20)), \
+                self.assertRaises(L.DevJockError) as c:
+            d.token()
+        self.assertIn("cannot read keychain service 'svc'", str(c.exception))
+
+    def test_unreadable_oauth_sign_in_is_plain(self):
+        fake = mock.MagicMock()
+        fake._load_tokens.side_effect = ValueError("corrupt")
+        with mock.patch.object(L, "_plugin_lib", return_value=Path("/nonexistent")), \
+                mock.patch.dict(sys.modules, {"authorize_devjock_api": fake}), self.assertRaises(L.DevJockError) as c:
+            L.DevJock({}).token()
+        self.assertIn("cannot read the DevJock sign-in (ValueError)", str(c.exception))
+
+    def test_command_prints_one_sentence_not_a_traceback(self):
+        cfg = {"handoff_task": "48-1", "default_session": "s"}
+        with mock.patch.object(L, "load_config", return_value=cfg), \
+                mock.patch.object(L.DevJock, "post", side_effect=L.busy("create_blog_post")), \
+                self.assertRaises(SystemExit) as c:
+            L.main(["send", "hello"])
+        self.assertEqual(str(c.exception.code), "listener send: DevJock is busy (too many requests) during "
+                                                "create_blog_post")
+
+    def test_daemon_logs_the_plain_sentence(self):
+        lines = []
+        dj = mock.Mock()
+        with mock.patch.object(L, "poll_flags", side_effect=L.busy("list_agent_sessions")), \
+                mock.patch.object(L, "log", side_effect=lines.append):
+            L.daemon({"handoff_task": "48-1"}, dj=dj, once=True, sleep=lambda s: None)
+        self.assertEqual(lines[-1], "pass failed (next try in 60s): DevJock is busy (too many requests) during "
+                                    "list_agent_sessions")
+
+    def test_a_429_task_id_is_not_busy(self):
+        body = json.dumps({"result": {"isError": True, "content": [{"type": "text", "text": "Error: task 48-429 not found"}]}})
+        r = mock.MagicMock()
+        r.__enter__.return_value.read.return_value = body.encode()
+        with mock.patch.object(L.urllib.request, "urlopen", return_value=r), self.assertRaises(L.DevJockError) as c:
+            self.dj().call("read_single_task", {})
+        self.assertNotIn("busy", str(c.exception))
+        self.assertIn("48-429 not found", str(c.exception))
+
+    def refresh_raising(self, exc):
+        fake = mock.MagicMock()
+        fake._load_tokens.return_value = {"access_token": "a", "refresh_token": "r", "client_id": "c"}
+        fake._refresh_token.side_effect = exc
+        return fake
+
+    def test_refresh_network_failure_is_not_a_sign_in_problem(self):
+        fake = self.refresh_raising(L.urllib.error.URLError("nodename nor servname provided"))
+        with mock.patch.object(L, "_plugin_lib", return_value=Path("/nonexistent")), \
+                mock.patch.dict(sys.modules, {"authorize_devjock_api": fake}), self.assertRaises(L.DevJockError) as c:
+            L.DevJock({}).token(refresh=True)
+        self.assertIn("unreachable", str(c.exception))
+        self.assertNotIn("Initialize", str(c.exception))
+
+    def test_refresh_rejected_asks_to_sign_in(self):
+        fake = self.refresh_raising(L.urllib.error.HTTPError("u", 400, "bad", {}, None))
+        with mock.patch.object(L, "_plugin_lib", return_value=Path("/nonexistent")), \
+                mock.patch.dict(sys.modules, {"authorize_devjock_api": fake}), self.assertRaises(L.DevJockError) as c:
+            L.DevJock({}).token(refresh=True)
+        self.assertIn("Initialize DevJock", str(c.exception))
+
+
+    def test_refresh_has_a_real_time_limit_and_restores_it(self):
+        seen = []
+        fake = self.refresh_raising(None)
+        fake._refresh_token.side_effect = lambda *a: seen.append(L.socket.getdefaulttimeout()) or "tok"
+        before = L.socket.getdefaulttimeout()
+        with mock.patch.object(L, "_plugin_lib", return_value=Path("/nonexistent")), \
+                mock.patch.dict(sys.modules, {"authorize_devjock_api": fake}):
+            self.assertEqual(L.DevJock({}).token(refresh=True), "tok")
+        self.assertEqual(seen, [L.REFRESH_TIMEOUT])
+        self.assertEqual(L.socket.getdefaulttimeout(), before)
+
 if __name__ == "__main__":
     unittest.main()
+
