@@ -261,12 +261,33 @@ class DevJock:
                 break
         return out
 
-    def flagged_chats(self, user_id):
-        """Chats flagged action_required for this user, with their task and last agent message."""
-        r = self.call("list_agent_sessions", {"action_required": int(user_id),
-                                              "resolves": "task_context,last_agent_message", "page_size": 50})
-        rows = (r.get("items") or []) if isinstance(r, dict) else (r if isinstance(r, list) else [])
+    def flagged_chats(self, user_id, max_pages=10):
+        """Chats flagged action_required for this user, with their task and last agent message. Every page is read:
+        a chat missing from a cut-off list would look like a cleared flag (48-42579). An unreadable reply raises."""
+        rows = []
+        for page in range(1, max_pages + 1):
+            r = self.call("list_agent_sessions", {"action_required": int(user_id), "page": page,
+                                                  "resolves": "task_context,last_agent_message", "page_size": 50})
+            if isinstance(r, list):
+                rows.extend(r)
+                break
+            if isinstance(r, str) and re.search(r"\bno\b.*\bfound\b", r, re.I):
+                break                              # "No agent sessions found": nothing flagged
+            if not isinstance(r, dict):
+                raise DevJockError(f"list_agent_sessions: unexpected reply {str(r)[:120]}")
+            rows.extend(r.get("items") or [])
+            if not (r.get("has_more_pages") or r.get("has_more")):
+                break
         return [c for c in rows if isinstance(c, dict) and str(c.get("action_required") or "") == str(user_id)]
+
+    def recent_exchange(self, chat_id, page_size=50):
+        """The flagged chat's last turn, oldest first: the message that started it and every agent message after it
+        (48-42579: the ask is often an earlier message of the turn, not its last one). Raises DevJockError when the
+        chat cannot be read; [] for an unexpected reply."""
+        r = self.call("list_agent_session_messages", {"chat_id": int(chat_id), "include_body": 1,
+                                                      "sort_dir": "desc", "page_size": page_size})
+        msgs = (r.get("messages") or []) if isinstance(r, dict) else []
+        return exchange_from(msgs)
 
     def reply_chat(self, chat_id, workspace_id, text, timeout=600):
         """Post the answer into the flagged chat as the user. That clears the flag and gives the agent its turn."""
@@ -292,6 +313,10 @@ class DevJock:
         r = self.call("read_agent_session_metadata", {"chat_id": int(chat_id)})
         return r if isinstance(r, dict) else {}
 
+    def chat_flag(self, chat_id):
+        """read_agent_session_metadata as returned: a dict, or the server's plain text (e.g. "not found")."""
+        return self.call("read_agent_session_metadata", {"chat_id": int(chat_id)})
+
     def set_flag(self, chat_id, user_id):
         return self.call("update_agent_session_metadata", {"chat_id": int(chat_id), "action_required": int(user_id)})
 
@@ -304,6 +329,53 @@ class DevJock:
 
 
 # ------------------------------------------------------------------ parsing and routing
+EXCHANGE_MAX = 3500
+FLAG_CHECKS_PER_PASS = 8                           # chat reads per daemon pass for hand-offs missing from the list
+CHAT_GONE = re.compile(r"^\s*(?:[\w.]+:\s*)?(?:\[\d{3}\]\s*)?(?:error:\s*)?(?:"
+                       r"no (?:chat|agent session) found"
+                       r"|(?:chat|agent session)(?:\s+(?:id\s+)?#?c?\d+)?\s+"
+                       r"(?:not found|does not exist|was deleted|has been deleted))", re.I)
+
+
+def exchange_from(msgs):
+    """Newest-first chat messages -> [(role, text)] oldest first: agent messages back to the last user message,
+    which is included as context. Tool calls and hidden or empty messages are skipped."""
+    out = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = ((m.get("role") or {}).get("type") if isinstance(m.get("role"), dict) else m.get("role")) or ""
+        text = plain(str(m.get("message") or "")).strip()
+        if m.get("is_hidden") and role != "user":  # a hidden user message (another agent's) still starts the turn
+            continue
+        if role == "ai" and text:
+            out.append(("agent", text))
+        elif role == "user":
+            if text:
+                out.append(("user", text))
+            break
+    return list(reversed(out))
+
+
+def exchange_text(exchange, last_message, cid):
+    """The hand-off text: every agent message of the flagging turn (the ask is among them), with the message that
+    started the turn as context. Falls back to the chat's last agent message."""
+    agent = [t for r, t in exchange if r == "agent"]
+    if len(agent) <= 1:
+        return last_message
+    most = EXCHANGE_MAX // 400
+    if len(agent) > most:                          # a very long turn: its first messages and its last ones
+        agent = agent[:2] + [f"… ({len(agent) - most + 1} messages left out; see chat c{cid})"] + agent[-(most - 3):]
+    asked = next((t for r, t in exchange if r == "user"), "")
+    body = "\n\n".join(agent)
+    cut = len(body) > EXCHANGE_MAX
+    if cut:                                        # every message keeps its start: the ask survives wherever it is
+        each = max(400, EXCHANGE_MAX // len(agent))
+        body = "\n\n".join(t if len(t) <= each else t[:each] + " …" for t in agent)
+    head = f"(The agent's turn, oldest first, in reply to: \"{short(asked, 200)}\")\n\n" if asked else ""
+    return head + body + (f"\n(cut; the whole turn is in chat c{cid})" if cut else "")
+
+
 def plain(content):
     """Blog HTML -> text with line breaks kept at block boundaries."""
     s = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|blockquote|pre)>", "\n", content or "")
@@ -488,6 +560,7 @@ def publish_claims(cfg, now=None, force=False):
     now = now or time.time()
     st = read_state()
     claims, probes = local_claims(cfg, st), live_probes(st, now)
+    dismissed = local_dismissals(st)
     path = claims_dir(cfg) / f"{host_name(cfg)}.json"
     last = st.get("claims_published") or {}
     if not last:                                   # state lost: compare with the file this computer left
@@ -495,11 +568,11 @@ def publish_claims(cfg, now=None, force=False):
             last = json.loads(path.read_text())
     refresh = 60 * float(cfg.get("claim_refresh_minutes") or 10)
     same = ((last.get("tasks") or {}) == {t: int(a) for t, a in claims.items()}
-            and list(last.get("probes") or []) == probes)
+            and list(last.get("probes") or []) == probes and list(last.get("dismissed") or []) == dismissed)
     if not force and same and (not (claims or probes) or now - float(last.get("at") or 0) < refresh):
         return None
     body = {"kind": "devjock-local-listener-claims", "v": 1, "host": host_name(cfg), "user": me(cfg),
-            "at": int(now), "stale_after_s": int(3 * refresh), "probes": probes,
+            "at": int(now), "stale_after_s": int(3 * refresh), "probes": probes, "dismissed": dismissed,
             "tasks": {t: int(a) for t, a in sorted(claims.items())}}
     try:
         save_json(path, body)
@@ -507,7 +580,7 @@ def publish_claims(cfg, now=None, force=False):
         log(f"claim file not written: {e}")
         return None
     with locked_state() as st2:
-        st2["claims_published"] = {"at": now, "tasks": body["tasks"], "probes": probes}
+        st2["claims_published"] = {"at": now, "tasks": body["tasks"], "probes": probes, "dismissed": dismissed}
     if not same:
         log(f"claims: {', '.join(body['tasks']) or 'none'}")
     return body
@@ -529,6 +602,26 @@ def read_peers(cfg, now=None):
     with locked_state() as st:
         st["peers"] = peers
     return peers
+
+
+def local_dismissals(st):
+    """Flag hand-offs a session here dismissed while the chat stays flagged. Published in the claim file so another
+    computer does not offer the same flag to its own sessions (48-42579)."""
+    return sorted(k for k, it in st["items"].items()
+                  if it.get("source") == "flag" and it.get("state") == "dismissed" and it.get("still_flagged")
+                  and not it.get("withdrawn") and not it.get("dismissed_by") and not it.get("probe")
+                  and not it.get("flag_closed"))
+
+
+def dismissed_on_peers(st):
+    """{key: host} for flag hand-offs dismissed on another computer. Every claim file counts, fresh or not: a
+    dismissal holds after that computer goes away."""
+    out = {}
+    for host, p in (st.get("peers") or {}).items():
+        if isinstance(p, dict):
+            for k in p.get("dismissed") or []:
+                out[str(k)] = str(p.get("host") or host)
+    return out
 
 
 def fresh_peers(st, now=None):
@@ -675,10 +768,10 @@ def decide(cfg, task, st, now=None):
 def reoffer_ignored(cfg, st, now, only_session=None):
     """Problem 3 (48-42257): a flag ignored because no session owned its task is offered again once one does, if
     the chat is still flagged. Also hands a flag back when the other computer that owned its task went away."""
-    n = 0
+    n, elsewhere = 0, dismissed_on_peers(st)
     for key, it in st["items"].items():
         if (it.get("source") != "flag" or it.get("state") != "ignored" or not it.get("still_flagged", True)
-                or it.get("probe")):
+                or it.get("probe") or key in elsewhere):
             continue
         target, why = decide(cfg, it.get("task") or "", st, now)
         if not target or (only_session and target != only_session):
@@ -714,7 +807,38 @@ def poll_flags(cfg, dj, now=None):
         return 0
     rows = dj.flagged_chats(user)
     read_peers(cfg, now)                           # local files: no network
-    st_probes = set(live_probes(read_state(), now))
+    before = read_state()
+    st_probes = set(live_probes(before, now))
+    # Network reads happen here, outside the state lock (hooks take it): the flagging turn of each new flag that is
+    # ready to deliver, and a check on every open hand-off whose flag vanished from the list.
+    turns, live_now = {}, set()
+    for c in rows:
+        cid = str(c.get("id") or "")
+        key = f"chat:{cid}@{str(c.get('action_required_on') or '').replace(' ', 'T')}"
+        live_now.add(key)
+        last = c.get("last_agent_message") if isinstance(c.get("last_agent_message"), dict) else {}
+        flagged, said = _epoch(c.get("action_required_on")), _epoch(last.get("created_on"))
+        waiting = flagged and (not said or said < flagged) and now - flagged < ASK_WAIT
+        peer_probe = any(is_probe(cid, c.get("action_required_on"), p.get("probes") or [])
+                         for p in fresh_peers(before, now))
+        if (cid and key not in before["items"] and not waiting and not peer_probe
+                and not is_probe(cid, c.get("action_required_on"), st_probes) and hasattr(dj, "recent_exchange")):
+            try:
+                turns[key] = dj.recent_exchange(cid)
+            except Exception as e:  # noqa: BLE001  (the last message still goes out)
+                log(f"chat c{cid}: could not read its last turn ({str(e)[:120]}); sending its last message")
+    # Only hand-offs that could still matter are checked, at most FLAG_CHECKS_PER_PASS a pass; the rest are left
+    # as they are until a later pass (unchecked counts as kept, never as cleared).
+    suspects = [k for k, it in before["items"].items()
+                if it.get("source") == "flag" and k not in live_now and not it.get("result") and not it.get("probe")
+                and (it.get("state") in ("received", "delivered", "acked")
+                     or (it.get("state") in ("dismissed", "ignored") and it.get("still_flagged", True)
+                         and not it.get("withdrawn")))]
+    suspects.sort(key=lambda k: float(before["items"][k].get("flag_checked_at") or 0))   # least recently checked first
+    checked = suspects[:FLAG_CHECKS_PER_PASS]
+    kept = set(suspects[FLAG_CHECKS_PER_PASS:])
+    kept |= {k for k in checked if still_flagged(dj, before["items"][k], user)}
+    gone_elsewhere = dismissed_on_peers(before)
     new, live_keys = 0, set()
     with locked_state() as st:
         items = st["items"]
@@ -748,12 +872,19 @@ def poll_flags(cfg, dj, now=None):
             text = (last.get("message") or "").strip() or "No agent message came with the flag; open the chat."
             if str(last.get("truncated")).lower() == "true":
                 text += f"\n(message cut; the rest is in chat c{cid})"
+            if key in turns:
+                text = exchange_text(turns[key], text, cid)
+            if flagged and said and said < flagged:      # waited ASK_WAIT and the agent never wrote after flagging
+                text = ("(This message is older than the flag; the agent may not have written its ask. Open the "
+                        f"chat if it does not make sense: https://www.devjock.ai/chat/{cid})\n" + text)
             target, why = decide(cfg, task, st, now)
             # Another computer listens too: give its claim file a moment to show a session that just came up there,
             # so the fallback does not grab a flag that session is about to own.
             if (target and target == cfg.get("flag_default_session") and fresh_peers(st, now) and flagged
                     and now - flagged < float(cfg.get("fallback_grace_seconds") or 0)):
                 continue
+            if key in gone_elsewhere:
+                target, why = None, f"dismissed on {gone_elsewhere[key]}"
             items[key] = {"state": "received" if target else "ignored", "source": "flag", "chat_id": cid,
                           "chat_name": c.get("chat_name"), "task": task, "target": target, "text": text,
                           "workspace_id": c.get("workspace_id") or tc.get("workspace_id"), "received_at": now,
@@ -762,14 +893,30 @@ def poll_flags(cfg, dj, now=None):
             log(f"{'received' if target else 'ignored'} {key} ({task or 'no task'}) -> {target}"
                 f"{f' ({why})' if why and not target else ''}: {short(text, 80)}")
             new += 1
+        for key in checked:
+            if key in items:
+                items[key]["flag_checked_at"] = now
         for key, it in items.items():
             if it.get("source") != "flag":
                 continue
-            if it.get("state") == "ignored":
-                it["still_flagged"] = key in live_keys
-            elif it.get("state") == "received" and key not in live_keys:   # cleared in DevJock before delivery
-                it.update(state="dismissed", dismissed_at=now, withdrawn=True)
+            if (key in gone_elsewhere and it.get("state") in ("ignored", "received") and not it.get("probe")):
+                # Dismissed by a session on another computer (the flag stays on for the person): not offered here.
+                it.update(state="dismissed", dismissed_at=now, dismissed_by=gone_elsewhere[key],
+                          still_flagged=key in live_keys or key in kept)
+                log(f"dismissed {key}: dismissed on {gone_elsewhere[key]}")
+            elif it.get("state") == "ignored":
+                it["still_flagged"] = key in live_keys or key in kept
+            elif it.get("state") == "dismissed":
+                it["still_flagged"] = key in live_keys or key in kept     # kept from pruning while flagged
+            elif it.get("state") == "received" and key not in live_keys and key not in kept:   # cleared in DevJock
+                it.update(state="dismissed", dismissed_at=now, withdrawn=True, still_flagged=False)
                 log(f"withdrawn {key}: the flag was cleared in DevJock")
+            elif it.get("state") in ("delivered", "acked") and not it.get("result") and key not in live_keys:
+                # Answered or closed in DevJock by someone else: stop reminding the session (48-42579).
+                if key in kept:
+                    continue
+                it.update(state="closed", closed_at=now, why="the flag was cleared in DevJock")
+                log(f"closed {key}: the flag was cleared in DevJock; no answer needed from {it.get('target')}")
             elif it.get("state") == "received" and not it.get("probe"):
                 # Its session closed before taking it: let go, so it is not delivered here after another computer
                 # delivered it (2026-12-19). reoffer_ignored gives it back if a session for the task returns.
@@ -782,9 +929,41 @@ def poll_flags(cfg, dj, now=None):
     return new
 
 
+def still_flagged(dj, it, user):
+    """True when DevJock says the chat still carries this very flag for this user. A chat can be missing from the
+    flagged list without being cleared (a cut-off or failed list); never withdraw or close on that alone. When the
+    chat cannot be read, keep the hand-off (True)."""
+    read = getattr(dj, "chat_flag", None) or getattr(dj, "chat_meta", None)
+    if read is None:
+        return False
+    try:
+        m = read(it["chat_id"])
+    except Exception as e:  # noqa: BLE001
+        # Only a reply saying this chat is gone counts as cleared; any other failure (network, 404 from the
+        # gateway, an unknown tool, busy, 5xx) keeps the hand-off.
+        return not CHAT_GONE.search(str(e))
+    if isinstance(m, str):                         # a plain-text reply: gone if it says the chat is, else keep
+        return not CHAT_GONE.search(m)
+    if not isinstance(m, dict) or "id" not in m or "action_required" not in m:
+        # Not chat metadata (an error object or an odd reply). A real chat always carries both fields, with
+        # action_required null when unflagged. A missing chat comes back as a plain HTTP 400 (checked 2026-12-19),
+        # which cannot be told from other errors: keep the hand-off; its reminders stop after REOFFER_HOURS.
+        return not CHAT_GONE.search(str((m or {}).get("message") or (m or {}).get("error") or "")
+                                    if isinstance(m, dict) else "")
+    if str(m.get("action_required") or "") != str(user):
+        return False
+    on, mine = m.get("action_required_on"), it.get("created_on")
+    if not on or not mine:
+        return True
+    a, b = _epoch(str(on).replace("T", " ")), _epoch(str(mine).replace("T", " "))
+    return a == b if (a is not None and b is not None) else str(on) == str(mine)
+
+
 def prune(st, now, keep_days=14):
     old = [k for k, v in st["items"].items()
-           if v.get("state") in ("done", "ignored", "seeded", "dismissed", "probe") and now - v.get("received_at", now) > keep_days * 86400]
+           if v.get("state") in ("done", "ignored", "seeded", "dismissed", "probe", "closed")
+           and not (v.get("source") == "flag" and v.get("state") == "dismissed" and v.get("still_flagged")
+                    and now - float(v.get("dismissed_at") or v.get("received_at") or 0) < 90 * 86400) and now - v.get("received_at", now) > keep_days * 86400]
     for k in old:
         del st["items"][k]
 
@@ -864,7 +1043,7 @@ FYI_RE = re.compile(r"^\s*FYI\s*:\s*", re.I)
 
 
 def _due(kind, it, cfg, now):
-    if it.get("fyi") or it.get("probe") or it.get("state") == "dismissed":   # nothing posted for FYI/probe/dismissed
+    if it.get("fyi") or it.get("probe") or it.get("state") in ("dismissed", "closed"):   # nothing posted for FYI/probe/dismissed
         return False
     inflight = (it.get("posting") or {}).get(kind)
     if inflight and now - inflight < 180:          # another flush is posting it: never twice
@@ -925,7 +1104,10 @@ def daemon(cfg, dj=None, once=False, sleep=time.sleep):
     while True:
         try:
             if cfg.get("flag_handoffs", True):
-                poll_flags(cfg, dj)
+                try:
+                    poll_flags(cfg, dj)
+                except Exception as e:  # noqa: BLE001  (a bad flag list must not stop answers being posted)
+                    log(f"flag poll failed: {str(e)[:300]}")
             if cfg.get("blog_handoffs"):
                 poll(cfg, dj)
             flush(cfg, dj)
@@ -978,7 +1160,9 @@ def wake_message(got):
         elif it.get("source") == "flag":
             src = (f"the chat \"{it.get('chat_name') or 'chat'}\" (c{it.get('chat_id')}, task {it.get('task') or '-'}) "
                    f"is flagged as waiting on the user: https://www.devjock.ai/chat/{it.get('chat_id')} . This is "
-                   "its last message. Your answer is posted into that chat, which closes the flag")
+                   "what the agent wrote. Your answer is posted into that chat, which closes the flag. Answer ONLY "
+                   "with the `done` command below: never with chat_with_worker, chat_with_agent or a message in "
+                   "another chat, which puts the answer in the wrong chat")
         else:
             src = f"from {it.get('created_by') or 'DevJock'}; the sender is told you have it"
         parts.append(f"\n[{key}] at {it.get('created_on') or '?'}: {src}\n<<<{tag}\n{body}\n{tag}>>>")
@@ -988,7 +1172,8 @@ def wake_message(got):
     parts.append("\nDo what each one asks; if it needs the user, tell them and get their answer first. When one is "
                  "finished, report it with exactly this command (it delivers the answer and closes the hand-off; do "
                  "not post the answer yourself), in 1-3 short sentences with links. If it needs no answer, use "
-                 "`dismiss <key>` in place of `done`:")
+                 "`dismiss <key>` in place of `done` (the chat stays flagged for the person; add --close-flag only if the "
+                 "chat needs nobody):")
     for key, _ in work:
         parts.append(f"  python3 {sh_quote(cli)} done {key} --result \"<result>\"")
     return "\n".join(parts)
@@ -1068,8 +1253,10 @@ def _wait_loop(cfg, sid, now, sleep, max_seconds):
 REOFFER_HOURS = 24
 
 
-def dismiss(key):
-    """Close a hand-off without a result (stops the reminders). Posts nothing."""
+def dismiss(key, close_flag=False):
+    """Close a hand-off without a result (stops the reminders). Posts nothing. The chat's flag stays on, so the
+    person still sees the chat waiting on them (48-42579: dismissing cleared flags people still needed); pass
+    close_flag (`dismiss --close-flag`) only when the chat truly needs nobody."""
     with locked_state() as st:
         it = st["items"].get(key)
         if not it:
@@ -1077,10 +1264,15 @@ def dismiss(key):
         if it.get("state") in ("received", "delivered", "acked"):
             it.update(state="dismissed", dismissed_at=time.time())
             log(f"dismissed {key}")
+        if close_flag and it.get("state") == "dismissed":
+            it.update(flag_closed=True, still_flagged=False)   # the chat needs nobody: `done` refuses it now
         out = dict(it)
-    if out.get("source") == "flag" and out.get("state") == "dismissed":
-        with contextlib.suppress(Exception):       # do not leave the chat flagged with nobody on it
-            DevJock(load_config()).clear_flag(out["chat_id"], out.get("created_on"))
+    if close_flag and out.get("source") == "flag" and out.get("state") == "dismissed":
+        try:
+            r = DevJock(load_config()).clear_flag(out["chat_id"], out.get("created_on"))
+            out["flag"] = (f"left on: {r['skipped']}" if isinstance(r, dict) and r.get("skipped") else "cleared")
+        except Exception as e:  # noqa: BLE001
+            out["flag"] = f"NOT cleared ({str(e)[:120]}); clear it in the chat"
     return out
 
 
@@ -1139,6 +1331,14 @@ def done(key, result, cfg=None, dj=None):
         it = st["items"].get(key)
         if not it or it.get("state") in ("seeded", "ignored", "received"):
             raise SystemExit(f"{key} is not a hand-off delivered to a session (run `pending`)")
+        if (it.get("state") == "closed" or (it.get("state") == "dismissed"
+                                             and (it.get("withdrawn") or it.get("dismissed_by")
+                                                  or not it.get("still_flagged", True)))):
+            raise SystemExit(f"{key} is already closed ({it.get('why') or it.get('state')}); nothing is posted")
+        if it.get("flag_closed"):
+            raise SystemExit(f"{key} was dismissed with --close-flag; nothing is posted")
+        if it.get("state") == "dismissed":         # dismissed here, chat still flagged: answering it after all
+            it["state"] = "acked"
         if it.get("state") == "done":
             raise SystemExit(f"{key} is already done (result blog {it.get('result_blog_id')})")
         it["result"] = result.strip()
@@ -1458,7 +1658,10 @@ def main(argv=None):
     d = sub.add_parser("done", help="report a hand-off finished: posts the FROM-LOCAL result")
     d.add_argument("key")
     d.add_argument("--result", required=True)
-    sub.add_parser("dismiss", help="close a hand-off without a result (stops reminders)").add_argument("key")
+    ds = sub.add_parser("dismiss", help="close a hand-off without a result (stops reminders; the chat stays flagged)")
+    ds.add_argument("key")
+    ds.add_argument("--close-flag", action="store_true",
+                    help="also clear the chat's flag (only when the chat truly needs nobody)")
     sn = sub.add_parser("send", help="post a TO-LOCAL blog on the hand-off task (testing)")
     sn.add_argument("--to", help="@handle")
     sn.add_argument("text")
@@ -1491,7 +1694,8 @@ def main(argv=None):
     if a.cmd == "pending":
         return pending(a.session)
     if a.cmd == "dismiss":
-        print(f"{a.key}: {dismiss(a.key).get('state')}")
+        r = dismiss(a.key, a.close_flag)
+        print(f"{a.key}: {r.get('state')}" + (f"; flag {r['flag']}" if r.get("flag") else ""))
         return
     if a.cmd == "uninstall":
         print("removed" if uninstall(a.label, a.purge) else "was not installed")

@@ -607,13 +607,20 @@ class TestFlagHandoffs(Base):
         self.assertEqual(len(self.dj.replies), 1)
         self.assertEqual(self.items()[k]["state"], "done")
 
-    def test_dismiss_clears_the_flag(self):
+    def test_dismiss_keeps_the_flag_unless_asked(self):
         k = self.flag(506, "48-1", "ask")
         L.poll_flags(self.cfg, self.dj)
         L.claim("dj_main", "s1")
         with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
             L.dismiss(k)
-        self.assertEqual(self.dj.cleared, ["506"])
+        self.assertEqual(self.dj.cleared, [])                  # 48-42579: the person still needs to see it
+        self.assertEqual(self.items()[k]["state"], "dismissed")
+        k2 = self.flag(507, "48-1", "ask", on="2026-12-14 18:05:00")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k2, close_flag=True)
+        self.assertEqual(self.dj.cleared, ["507"])
 
     def test_blog_path_is_off_by_default(self):
         self.assertFalse(L.DEFAULTS["blog_handoffs"])
@@ -1084,6 +1091,301 @@ class TestProbeSafety(CheckBase):
         self.assertEqual([it["state"] for it in real], ["received"])
         self.assertFalse(real[0].get("probe"))
 
+
+
+def msg(role, text, hidden=0):
+    return {"role": {"type": role}, "message": text, "is_hidden": hidden}
+
+
+class TestReceivingSide(Base):
+    """48-42579: what reaches the receiving session, and when a hand-off is withdrawn, kept or closed."""
+
+    def flag(self, cid, msg_text, on="2026-12-14 18:00:00", said=None):
+        self.dj.flags.append({"id": cid, "chat_name": f"chat {cid}", "action_required": 7, "action_required_on": on,
+                              "workspace_id": 48, "task_context": {"task_id": "48-1", "workspace_id": 48},
+                              "last_agent_message": {"message": msg_text, "truncated": "False",
+                                                     **({"created_on": said} if said else {})}})
+        return f"chat:{cid}@{on.replace(' ', 'T')}"
+
+    def test_whole_turn_is_delivered_not_just_the_last_line(self):
+        k = self.flag(600, "Flagged Rohi; waiting.")
+        turn = [msg("ai", "Flagged Rohi; waiting."), msg("tool_result", "{...}"), msg("tool_use", "x"),
+                msg("ai", "Rohi, should I renew the domain for $20? Yes or no."), msg("user", "CYCLE check the domains"),
+                msg("ai", "an older turn")]
+        self.dj.recent_exchange = lambda cid: L.exchange_from(turn)
+        L.poll_flags(self.cfg, self.dj)
+        text = self.items()[k]["text"]
+        self.assertIn("should I renew the domain for $20", text)
+        self.assertIn("Flagged Rohi; waiting.", text)
+        self.assertIn("CYCLE check the domains", text)
+        self.assertNotIn("an older turn", text)
+        self.assertNotIn("{...}", text)
+        self.assertLess(text.index("renew the domain"), text.index("Flagged Rohi"))   # oldest first
+
+    def test_single_agent_message_is_sent_as_is(self):
+        k = self.flag(601, "Approve the invoice?")
+        self.dj.recent_exchange = lambda cid: L.exchange_from([msg("ai", "Approve the invoice?"), msg("user", "go")])
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["text"], "Approve the invoice?")
+
+    def test_unreadable_turn_falls_back_to_last_message(self):
+        k = self.flag(602, "the ask")
+        self.dj.recent_exchange = mock.Mock(side_effect=L.DevJockError("busy"))
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["text"], "the ask")
+
+    def test_ask_older_than_the_flag_is_labelled_after_the_wait(self):
+        k = self.flag(603, "old text", on="2026-12-14 18:00:00", said="2026-12-14 17:00:00")
+        L.poll_flags(self.cfg, self.dj, now=L._epoch("2026-12-14 18:00:00") + L.ASK_WAIT + 5)
+        self.assertIn("older than the flag", self.items()[k]["text"])
+
+    def test_missing_from_the_list_but_still_flagged_is_kept(self):
+        k = self.flag(604, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        self.dj.flags = []                                     # a cut-off or failed list
+        self.dj.chat_meta = lambda cid: {"id": 1, "action_required": 7, "action_required_on": "2026-12-14 18:00:00"}
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "received")
+        self.dj.chat_meta = mock.Mock(side_effect=L.DevJockError("busy"))     # cannot check: keep it
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "received")
+        self.dj.chat_meta = lambda cid: {"id": 1, "action_required": 0, "action_required_on": None}
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "dismissed")
+
+    def test_answered_elsewhere_closes_the_open_handoff(self):
+        k = self.flag(605, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        self.live("dj_main", "s1")
+        L.claim("dj_main", "s1")
+        self.dj.flags = []                                     # Rohi answered in the chat himself
+        self.dj.chat_meta = lambda cid: {"id": 1, "action_required": 0}
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "closed")
+        with mock.patch.object(L, "session_name", return_value="dj_main"):
+            self.assertIsNone(L.hook_prompt({"session_id": "s1"}))   # no more reminders
+
+    def test_open_handoff_still_flagged_stays_open(self):
+        k = self.flag(606, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        self.dj.flags = []
+        self.dj.chat_meta = lambda cid: {"id": 1, "action_required": 7, "action_required_on": "2026-12-14 18:00:00"}
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "acked")
+
+    def test_wake_message_says_answer_only_with_done(self):
+        self.flag(607, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        m = L.wake_message(L.claim("dj_main", "s1"))
+        self.assertIn("Answer ONLY with the `done` command", m)
+        self.assertIn("--close-flag", m)
+
+    def test_flagged_chats_reads_every_page_and_rejects_garbage(self):
+        pages = {1: {"items": [{"id": 1, "action_required": 7}], "has_more_pages": True},
+                 2: {"items": [{"id": 2, "action_required": 7}, {"id": 3, "action_required": 9}],
+                     "has_more_pages": False}}
+        d = L.DevJock({}, transport=lambda tool, args: pages[args["page"]])
+        self.assertEqual([c["id"] for c in d.flagged_chats(7)], [1, 2])
+        bad = L.DevJock({}, transport=lambda tool, args: "Error: something")
+        with self.assertRaises(L.DevJockError):
+            bad.flagged_chats(7)
+
+    def test_exchange_from_skips_tools_and_hidden(self):
+        got = L.exchange_from([msg("ai", "last"), msg("ai", "secret", hidden=1), msg("tool_use", "t"),
+                               msg("ai", "<p>first</p>"), msg("user", "start"), msg("ai", "older")])
+        self.assertEqual(got, [("user", "start"), ("agent", "first"), ("agent", "last")])
+
+    def test_long_turn_is_cut_with_a_pointer_to_the_chat(self):
+        text = L.exchange_text([("agent", "A" * 3000), ("agent", "B" * 3000)], "last", 77)
+        self.assertIn("whole turn is in chat c77", text)
+        self.assertIn("A" * 1700, text)                        # every message keeps its start
+        self.assertIn("B" * 1700, text)
+        mid = L.exchange_text([("agent", "N" * 2000), ("agent", "ASK? " * 80), ("agent", "S" * 3000)], "x", 1)
+        self.assertIn("ASK? " * 80, mid)                       # an ask in the middle survives
+
+    def test_done_on_a_closed_handoff_posts_nothing(self):
+        k = self.flag(610, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        self.dj.flags, self.dj.chat_meta = [], (lambda cid: {"id": 1, "action_required": 0})
+        L.poll_flags(self.cfg, self.dj)
+        with self.assertRaises(SystemExit):
+            L.done(k, "late answer", self.cfg, self.dj)
+        L.flush(self.cfg, self.dj, now=L.time.time() + 600)
+        self.assertEqual(self.dj.replies, [])
+
+    def test_empty_list_replies_are_no_flags_not_errors(self):
+        for reply in ({"items": None, "has_more": False}, {}, "No agent sessions found"):
+            self.assertEqual(L.DevJock({}, transport=lambda t, a, r=reply: r).flagged_chats(7), [])
+
+    def test_dismissed_flag_still_on_is_not_pruned_and_not_redelivered(self):
+        k = self.flag(611, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k)
+        L.poll_flags(self.cfg, self.dj)
+        with L.locked_state() as st:
+            L.prune(st, L.time.time() + 30 * 86400)
+        self.assertIn(k, self.items())
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "dismissed")
+        with L.locked_state() as st:                           # still flagged after 90 days: let go anyway
+            L.prune(st, L.time.time() + 91 * 86400)
+        self.assertNotIn(k, self.items())
+
+    def test_still_flagged_reads_the_chat_carefully(self):
+        it = {"chat_id": "1", "created_on": "2026-12-14 18:00:00"}
+        dj = mock.Mock(spec=["chat_meta"])
+        for meta, want in (({"id": 1, "action_required": 7, "action_required_on": "2026-12-14T18:00:00"}, True),
+                           ({"id": 1, "action_required": 7}, True),
+                           ({"id": 1, "action_required": 7, "action_required_on": "2026-12-14 19:00:00"}, False),
+                           ({"id": 1, "action_required": None}, False), ({"success": False, "message": "busy"}, True),
+                           ({"error": "chat not found"}, False), ({}, True), ("Chat not found", False),
+                           ("Error: tool not found", True), ("HTTP 404", True)):
+            dj.chat_meta = lambda cid, m=meta: m
+            self.assertEqual(L.still_flagged(dj, it, 7), want, meta)
+        dj.chat_meta = mock.Mock(side_effect=L.DevJockError("busy"))
+        self.assertTrue(L.still_flagged(dj, it, 7))
+
+    def test_kept_received_handoff_is_still_released_when_its_session_goes(self):
+        self.live("dj_main", "s1")
+        k = self.flag(612, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        self.dj.flags = []
+        self.dj.chat_meta = lambda cid: {"id": 1, "action_required": 7, "action_required_on": "2026-12-14 18:00:00"}
+        with mock.patch.object(L, "decide", return_value=(None, "no session for the task")):
+            L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "ignored")
+
+    def test_hidden_user_message_starts_the_turn(self):
+        got = L.exchange_from([msg("ai", "answer"), msg("user", "from another agent", hidden=1),
+                               msg("ai", "an older turn")])
+        self.assertEqual(got, [("user", "from another agent"), ("agent", "answer")])
+
+    def test_plain_text_metadata_reply(self):
+        it = {"chat_id": "1", "created_on": "2026-12-14 18:00:00"}
+        for text, want in (("Chat not found", False), ("Service notice: try later", True)):
+            self.assertEqual(L.still_flagged(mock.Mock(chat_flag=lambda c, t=text: t), it, 7), want)
+
+    def test_bad_flag_list_does_not_stop_answers(self):
+        flushed = []
+        dj = mock.Mock(flagged_chats=mock.Mock(side_effect=L.DevJockError("odd reply")))
+        with mock.patch.object(L, "flush", side_effect=lambda c, d: flushed.append(1)), \
+                mock.patch.object(L, "log"):
+            L.daemon(dict(self.cfg), dj, once=True, sleep=lambda s: None)
+        self.assertEqual(flushed, [1])
+
+    def test_dismissed_still_flagged_missing_from_one_list_is_kept(self):
+        k = self.flag(613, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k)
+        self.dj.flags = []
+        self.dj.chat_meta = lambda cid: {"id": 1, "action_required": 7, "action_required_on": "2026-12-14 18:00:00"}
+        L.poll_flags(self.cfg, self.dj)
+        self.assertTrue(self.items()[k]["still_flagged"])
+
+    def test_close_flag_failure_is_reported(self):
+        k = self.flag(614, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        self.dj.clear_flag = mock.Mock(side_effect=L.DevJockError("unreachable"))
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            self.assertIn("NOT cleared", L.dismiss(k, close_flag=True)["flag"])
+
+    def test_deleted_chat_closes_and_busy_keeps(self):
+        it = {"chat_id": "1", "created_on": "2026-12-14 18:00:00"}
+        gone = mock.Mock(spec=["chat_meta"], chat_meta=mock.Mock(side_effect=L.DevJockError("Error: chat not found")))
+        for text in ("Chat 123 not found", "read_agent_session_metadata: Error: agent session 9 was deleted",
+                     "read_agent_session_metadata: [404] Agent session not found", "No agent session found"):
+            g2 = mock.Mock(spec=["chat_meta"], chat_meta=mock.Mock(side_effect=L.DevJockError(text)))
+            self.assertFalse(L.still_flagged(g2, it, 7), text)
+        for text in ("read_agent_session_metadata: HTTP 404", "Error: tool not found", "method not found",
+                     "Error: chat's workspace was not found", "Session not found"):
+            down = mock.Mock(spec=["chat_meta"], chat_meta=mock.Mock(side_effect=L.DevJockError(text)))
+            self.assertTrue(L.still_flagged(down, it, 7), text)
+        busy = mock.Mock(spec=["chat_meta"], chat_meta=mock.Mock(side_effect=L.DevJockError("Too Many Attempts")))
+        self.assertFalse(L.still_flagged(gone, it, 7))
+        self.assertTrue(L.still_flagged(busy, it, 7))
+
+    def test_flag_checks_are_capped_and_skip_closed_items(self):
+        keys = [self.flag(700 + i, "ask", on=f"2026-12-14 18:{i:02d}:00") for i in range(12)]
+        L.poll_flags(self.cfg, self.dj)
+        with L.locked_state() as st:                           # a withdrawn one: never checked again
+            st["items"][keys[0]].update(state="dismissed", withdrawn=True, still_flagged=False)
+        self.dj.flags = []
+        calls = []
+        self.dj.chat_meta = lambda cid: calls.append(cid) or {"id": 1, "action_required": 0}
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(len(calls), L.FLAG_CHECKS_PER_PASS)
+        self.assertNotIn("700", calls)
+        states = [self.items()[k]["state"] for k in keys[1:]]
+        self.assertEqual(states.count("dismissed"), L.FLAG_CHECKS_PER_PASS)   # the rest wait for a later pass
+        self.assertEqual(states.count("received"), 11 - L.FLAG_CHECKS_PER_PASS)
+
+    def test_very_long_turn_stays_near_the_cap(self):
+        text = L.exchange_text([("agent", f"m{i} " + "x" * 2000) for i in range(30)], "last", 5)
+        self.assertLess(len(text), L.EXCHANGE_MAX + 800)
+        self.assertIn("m0 ", text)
+        self.assertIn("m29 ", text)
+        self.assertIn("left out; see chat c5", text)
+
+    def test_flag_checks_rotate_so_none_is_starved(self):
+        keys = [self.flag(800 + i, "ask", on=f"2026-12-14 18:{i:02d}:00") for i in range(10)]
+        L.poll_flags(self.cfg, self.dj)
+        self.dj.flags = []
+        seen = []
+        self.dj.chat_meta = mock.Mock(side_effect=lambda cid: seen.append(cid) or (_ for _ in ()).throw(
+            L.DevJockError("403 forbidden")))                  # unreadable: kept, re-checked later
+        L.poll_flags(self.cfg, self.dj, now=L.time.time() + 1)
+        L.poll_flags(self.cfg, self.dj, now=L.time.time() + 2)
+        self.assertEqual(set(seen), {str(800 + i) for i in range(10)})
+
+    def test_dismissal_on_another_computer_is_respected_here(self):
+        k = self.flag(820, "ask")
+        os.makedirs(self.cfg["claims_dir"], exist_ok=True)
+        L.save_json(L.Path(self.cfg["claims_dir"]) / "other-mac.json",
+                    {"kind": "devjock-local-listener-claims", "v": 1, "host": "other-mac", "user": 7, "at": 1,
+                     "stale_after_s": 1, "probes": [], "tasks": {}, "dismissed": [k]})
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.items()[k]["state"], "dismissed")
+        self.assertEqual(self.items()[k]["dismissed_by"], "other-mac")
+        with L.locked_state() as st:
+            st["items"][k].update(state="ignored", still_flagged=True)   # the window before poll_flags converts it
+            self.assertEqual(L.reoffer_ignored(self.cfg, st, L.time.time()), 0)
+
+    def test_local_dismissal_is_published_for_other_computers(self):
+        k = self.flag(821, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k)
+        L.poll_flags(self.cfg, self.dj)
+        body = L.publish_claims(self.cfg, force=True)
+        self.assertEqual(body["dismissed"], [k])
+
+    def test_dismissed_but_flagged_can_still_be_answered(self):
+        k = self.flag(830, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k)
+        L.done(k, "yes after all", self.cfg, self.dj)
+        self.assertEqual(self.dj.replies[-1][0], "830")
+        self.assertIn("yes after all", self.dj.replies[-1][1])
+
+    def test_done_after_close_flag_posts_nothing(self):
+        k = self.flag(831, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        L.claim("dj_main", "s1")
+        with mock.patch.object(L, "DevJock", lambda cfg: self.dj):
+            L.dismiss(k, close_flag=True)
+        with self.assertRaises(SystemExit):
+            L.done(k, "late", self.cfg, self.dj)
+        self.assertEqual(self.dj.replies, [])
 
 if __name__ == "__main__":
     unittest.main()
