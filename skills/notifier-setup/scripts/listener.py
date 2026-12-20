@@ -293,6 +293,8 @@ class DevJock:
             r = self.call("list_agent_session_messages", {"chat_id": int(chat_id), "include_body": 1,
                                                           "sort_dir": "desc", "page_size": page_size, "page": page})
             if not isinstance(r, dict):
+                if page > 1 and not turn_started(msgs):
+                    return [("earlier", "")] + exchange_from(msgs)
                 break
             msgs += r.get("messages") or []
             if turn_started(msgs):
@@ -396,8 +398,11 @@ def exchange_text(exchange, last_message, cid):
     asked = next((t for r, t in exchange if r == "user"), "")
     body = "\n\n".join(agent)
     cut = len(body) > EXCHANGE_MAX
-    if cut:   # the last message is kept whole (an ask at its end must survive); earlier ones keep their start
+    if cut:   # the last message is kept whole when it fits (an ask at its end must survive); else its start and end
         *before, final = agent
+        if len(final) > EXCHANGE_MAX:
+            half = EXCHANGE_MAX // 2
+            final = final[:half] + f" … (middle cut; see chat c{cid}) … " + final[-half:]
         each = max(400, (EXCHANGE_MAX - len(final)) // max(1, len(before)))
         body = "\n\n".join([t if len(t) <= each else t[:each] + " …" for t in before] + [final])
     if asked:
@@ -844,7 +849,7 @@ def poll_flags(cfg, dj, now=None):
     st_probes = set(live_probes(before, now))
     # Network reads happen here, outside the state lock (hooks take it): the flagging turn of each new flag that is
     # ready to deliver, and a check on every open hand-off whose flag vanished from the list.
-    turns, live_now, deferred = {}, set(), set()
+    turns, live_now, deferred, tried = {}, set(), set(), 0
     for c in rows:
         cid = str(c.get("id") or "")
         key = f"chat:{cid}@{str(c.get('action_required_on') or '').replace(' ', 'T')}"
@@ -856,9 +861,10 @@ def poll_flags(cfg, dj, now=None):
                          for p in fresh_peers(before, now))
         if (cid and key not in before["items"] and not waiting and not peer_probe
                 and not is_probe(cid, c.get("action_required_on"), st_probes) and hasattr(dj, "recent_exchange")):
-            if len(turns) >= TURN_READS_PER_PASS:
+            if tried >= TURN_READS_PER_PASS:      # attempts, not successes: a dead server costs 8 reads a pass
                 deferred.add(key)                  # read on a later pass, never sent without its turn
                 continue
+            tried += 1
             try:
                 turns[key] = dj.recent_exchange(cid)
             except Exception as e:  # noqa: BLE001  (the last message still goes out)

@@ -1339,6 +1339,26 @@ class TestReceivingSide(Base):
         self.assertIn("Should I renew the domain for $20?", text)
         self.assertIn("e" * 400, text)
 
+    def test_a_huge_last_message_keeps_its_start_and_its_end(self):
+        text = L.exchange_text([("agent", "e" * 600), ("agent", "REPORT " + "r" * 39000 + " Should I renew?")], "x", 3)
+        self.assertLess(len(text), 2 * L.EXCHANGE_MAX + 800)
+        self.assertIn("REPORT", text)
+        self.assertIn("Should I renew?", text)
+        self.assertIn("middle cut; see chat c3", text)
+
+    def test_failed_turn_reads_count_toward_the_cap(self):
+        keys = [self.flag(960 + i, "ask", on=f"2026-12-14 16:{i:02d}:00") for i in range(L.TURN_READS_PER_PASS + 4)]
+        self.dj.recent_exchange = mock.Mock(side_effect=L.DevJockError("500"))
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(self.dj.recent_exchange.call_count, L.TURN_READS_PER_PASS)
+        self.assertEqual(sum(k in self.items() for k in keys), L.TURN_READS_PER_PASS)
+
+    def test_unreadable_older_page_marks_the_turn_as_starting_earlier(self):
+        dj = L.DevJock.__new__(L.DevJock)
+        dj.call = lambda tool, args, **kw: ({"messages": [msg("ai", "a")] + [msg("tool_use", "t")] * 49,
+                                             "has_more_pages": True} if args["page"] == 1 else "error")
+        self.assertEqual(dj.recent_exchange(5)[0], ("earlier", ""))
+
     def test_tool_heavy_turn_reads_older_pages_until_its_start(self):
         rows = ([msg("ai", "final words")] + [msg("tool_use", "t")] * 60 + [msg("ai", "ASK: renew for $20?")]
                 + [msg("tool_result", "r")] * 30 + [msg("user", "CYCLE start"), msg("ai", "older turn")])
