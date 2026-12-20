@@ -1190,6 +1190,17 @@ class TestPlainErrors(unittest.TestCase):
             L.DevJock({}).token(refresh=True)
         self.assertIn("Initialize DevJock", str(c.exception))
 
+    def test_refresh_server_error_is_not_a_sign_in_problem(self):
+        """CodeRabbit on PR 23: HTTP 500-504 from the refresh says nothing about the sign-in."""
+        for code in (500, 502, 503, 504):
+            fake = self.refresh_raising(L.urllib.error.HTTPError("u", code, "boom", {}, None))
+            with mock.patch.object(L, "_plugin_lib", return_value=Path("/nonexistent")), \
+                    mock.patch.dict(sys.modules, {"authorize_devjock_api": fake}), self.assertRaises(L.DevJockError) as c:
+                L.DevJock({}).token(refresh=True)
+            self.assertIn(f"HTTP {code}", str(c.exception))
+            self.assertIn("retries", str(c.exception))
+            self.assertNotIn("Initialize", str(c.exception))
+
 
     def test_refresh_has_a_real_time_limit_and_restores_it(self):
         seen = []

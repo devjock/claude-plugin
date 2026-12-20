@@ -211,6 +211,9 @@ class DevJock:
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 raise busy("sign-in refresh") from None
+            if e.code >= 500:                        # a server fault says nothing about the sign-in itself
+                raise DevJockError(f"DevJock sign-in refresh failed on DevJock's side (HTTP {e.code}); "
+                                   "the next check retries") from None
             raise DevJockError(f"DevJock sign-in could not be refreshed (HTTP {e.code}); say \"Initialize DevJock\" "
                                "once") from None
         except urllib.error.URLError as e:
