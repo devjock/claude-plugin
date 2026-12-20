@@ -1199,8 +1199,8 @@ class TestReceivingSide(Base):
     def test_long_turn_is_cut_with_a_pointer_to_the_chat(self):
         text = L.exchange_text([("agent", "A" * 3000), ("agent", "B" * 3000)], "last", 77)
         self.assertIn("whole turn is in chat c77", text)
-        self.assertIn("A" * 1700, text)                        # every message keeps its start
-        self.assertIn("B" * 1700, text)
+        self.assertIn("A" * 400, text)                         # earlier messages keep their start
+        self.assertIn("B" * 3000, text)                        # the last message is kept whole
         mid = L.exchange_text([("agent", "N" * 2000), ("agent", "ASK? " * 80), ("agent", "S" * 3000)], "x", 1)
         self.assertIn("ASK? " * 80, mid)                       # an ask in the middle survives
 
@@ -1328,10 +1328,63 @@ class TestReceivingSide(Base):
 
     def test_very_long_turn_stays_near_the_cap(self):
         text = L.exchange_text([("agent", f"m{i} " + "x" * 2000) for i in range(30)], "last", 5)
-        self.assertLess(len(text), L.EXCHANGE_MAX + 800)
+        self.assertLess(len(text), L.EXCHANGE_MAX + 2004 + 1200)   # the cap, plus the whole last message
         self.assertIn("m0 ", text)
         self.assertIn("m29 ", text)
         self.assertIn("left out; see chat c5", text)
+
+    def test_ask_at_the_end_of_a_long_last_message_survives(self):
+        text = L.exchange_text([("agent", "e" * 600), ("agent", "w" * 2960 + " Should I renew the domain for $20?")],
+                               "x", 9)
+        self.assertIn("Should I renew the domain for $20?", text)
+        self.assertIn("e" * 400, text)
+
+    def test_tool_heavy_turn_reads_older_pages_until_its_start(self):
+        rows = ([msg("ai", "final words")] + [msg("tool_use", "t")] * 60 + [msg("ai", "ASK: renew for $20?")]
+                + [msg("tool_result", "r")] * 30 + [msg("user", "CYCLE start"), msg("ai", "older turn")])
+        calls = []
+
+        def call(tool, args, **kw):
+            calls.append(args["page"])
+            n, p = args["page_size"], args["page"]
+            return {"messages": rows[(p - 1) * n:p * n], "has_more_pages": p * n < len(rows)}
+        dj = L.DevJock.__new__(L.DevJock)
+        dj.call = call
+        ex = dj.recent_exchange(5)
+        self.assertEqual(calls, [1, 2])
+        self.assertEqual(ex, [("user", "CYCLE start"), ("agent", "ASK: renew for $20?"), ("agent", "final words")])
+
+    def test_turn_that_never_starts_in_reach_says_so(self):
+        dj = L.DevJock.__new__(L.DevJock)
+        dj.call = lambda tool, args, **kw: {"messages": [msg("ai", f"a{args['page']}")] + [msg("tool_use", "t")] * 49,
+                                            "has_more_pages": True}
+        ex = dj.recent_exchange(5, max_pages=2)
+        self.assertEqual(ex[0], ("earlier", ""))
+        text = L.exchange_text(ex, "x", 5)
+        self.assertIn("starts earlier than shown, see chat c5", text)
+        self.assertIn("a1", text)
+
+    def test_turn_reads_are_capped_per_pass_and_the_rest_wait(self):
+        keys = [self.flag(900 + i, "ask", on=f"2026-12-14 17:{i:02d}:00") for i in range(L.TURN_READS_PER_PASS + 3)]
+        reads = []
+        self.dj.recent_exchange = lambda cid: reads.append(cid) or L.exchange_from([msg("ai", "a"), msg("ai", "b"),
+                                                                                  msg("user", "go")])
+        L.poll_flags(self.cfg, self.dj)
+        self.assertEqual(len(reads), L.TURN_READS_PER_PASS)
+        self.assertEqual(sum(k in self.items() for k in keys), L.TURN_READS_PER_PASS)   # the rest are not sent bare
+        L.poll_flags(self.cfg, self.dj)
+        self.assertTrue(all(k in self.items() and "b" in self.items()[k]["text"] for k in keys))
+
+    def test_done_refuses_a_dismissal_from_an_older_version(self):
+        k = self.flag(950, "ask")
+        L.poll_flags(self.cfg, self.dj)
+        with L.locked_state() as st:                           # 1.11.0 dismissed it and cleared the flag in DevJock
+            st["items"][k].update(state="dismissed", still_flagged=True)
+            st["items"][k].pop("kept_flag", None)
+        with self.assertRaises(SystemExit):
+            L.done(k, "answer", self.cfg, self.dj)
+        with L.locked_state() as st:
+            self.assertNotIn(k, L.local_dismissals(st))
 
     def test_flag_checks_rotate_so_none_is_starved(self):
         keys = [self.flag(800 + i, "ask", on=f"2026-12-14 18:{i:02d}:00") for i in range(10)]

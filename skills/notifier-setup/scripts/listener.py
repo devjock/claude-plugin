@@ -278,15 +278,29 @@ class DevJock:
             rows.extend(r.get("items") or [])
             if not (r.get("has_more_pages") or r.get("has_more")):
                 break
+        else:
+            log(f"flag list cut at {max_pages} pages ({len(rows)} chats); later flags wait for a later pass")
         return [c for c in rows if isinstance(c, dict) and str(c.get("action_required") or "") == str(user_id)]
 
-    def recent_exchange(self, chat_id, page_size=50):
+    def recent_exchange(self, chat_id, page_size=50, max_pages=4):
         """The flagged chat's last turn, oldest first: the message that started it and every agent message after it
-        (48-42579: the ask is often an earlier message of the turn, not its last one). Raises DevJockError when the
-        chat cannot be read; [] for an unexpected reply."""
-        r = self.call("list_agent_session_messages", {"chat_id": int(chat_id), "include_body": 1,
-                                                      "sort_dir": "desc", "page_size": page_size})
-        msgs = (r.get("messages") or []) if isinstance(r, dict) else []
+        (48-42579: the ask is often an earlier message of the turn, not its last one). Tool rows count toward a page,
+        so older pages are read until the turn's start is reached (at most max_pages); if it is never reached, the
+        result says the turn starts earlier. Raises DevJockError when the chat cannot be read; [] for an unexpected
+        reply."""
+        msgs = []
+        for page in range(1, max_pages + 1):
+            r = self.call("list_agent_session_messages", {"chat_id": int(chat_id), "include_body": 1,
+                                                          "sort_dir": "desc", "page_size": page_size, "page": page})
+            if not isinstance(r, dict):
+                break
+            msgs += r.get("messages") or []
+            if turn_started(msgs):
+                break
+            if not (r.get("has_more_pages") or r.get("has_more") or r.get("truncated")):
+                break
+        else:
+            return [("earlier", "")] + exchange_from(msgs)
         return exchange_from(msgs)
 
     def reply_chat(self, chat_id, workspace_id, text, timeout=600):
@@ -330,11 +344,21 @@ class DevJock:
 
 # ------------------------------------------------------------------ parsing and routing
 EXCHANGE_MAX = 3500
+TURN_READS_PER_PASS = 8                            # new flags whose turn is read per pass; the rest wait a pass
 FLAG_CHECKS_PER_PASS = 8                           # chat reads per daemon pass for hand-offs missing from the list
 CHAT_GONE = re.compile(r"^\s*(?:[\w.]+:\s*)?(?:\[\d{3}\]\s*)?(?:error:\s*)?(?:"
                        r"no (?:chat|agent session) found"
                        r"|(?:chat|agent session)(?:\s+(?:id\s+)?#?c?\d+)?\s+"
                        r"(?:not found|does not exist|was deleted|has been deleted))", re.I)
+
+
+def _role(m):
+    return ((m.get("role") or {}).get("type") if isinstance(m.get("role"), dict) else m.get("role")) or ""
+
+
+def turn_started(msgs):
+    """True when the newest-first messages reach the user message that started the last turn."""
+    return any(isinstance(m, dict) and _role(m) == "user" for m in msgs)
 
 
 def exchange_from(msgs):
@@ -344,7 +368,7 @@ def exchange_from(msgs):
     for m in msgs:
         if not isinstance(m, dict):
             continue
-        role = ((m.get("role") or {}).get("type") if isinstance(m.get("role"), dict) else m.get("role")) or ""
+        role = _role(m)
         text = plain(str(m.get("message") or "")).strip()
         if m.get("is_hidden") and role != "user":  # a hidden user message (another agent's) still starts the turn
             continue
@@ -361,7 +385,10 @@ def exchange_text(exchange, last_message, cid):
     """The hand-off text: every agent message of the flagging turn (the ask is among them), with the message that
     started the turn as context. Falls back to the chat's last agent message."""
     agent = [t for r, t in exchange if r == "agent"]
-    if len(agent) <= 1:
+    earlier = any(r == "earlier" for r, _ in exchange)
+    if len(agent) <= 1 and not earlier:
+        return last_message
+    if not agent:
         return last_message
     most = EXCHANGE_MAX // 400
     if len(agent) > most:                          # a very long turn: its first messages and its last ones
@@ -369,10 +396,16 @@ def exchange_text(exchange, last_message, cid):
     asked = next((t for r, t in exchange if r == "user"), "")
     body = "\n\n".join(agent)
     cut = len(body) > EXCHANGE_MAX
-    if cut:                                        # every message keeps its start: the ask survives wherever it is
-        each = max(400, EXCHANGE_MAX // len(agent))
-        body = "\n\n".join(t if len(t) <= each else t[:each] + " …" for t in agent)
-    head = f"(The agent's turn, oldest first, in reply to: \"{short(asked, 200)}\")\n\n" if asked else ""
+    if cut:   # the last message is kept whole (an ask at its end must survive); earlier ones keep their start
+        *before, final = agent
+        each = max(400, (EXCHANGE_MAX - len(final)) // max(1, len(before)))
+        body = "\n\n".join([t if len(t) <= each else t[:each] + " …" for t in before] + [final])
+    if asked:
+        head = f"(The agent's turn, oldest first, in reply to: \"{short(asked, 200)}\")\n\n"
+    elif earlier:
+        head = f"(The agent's turn, oldest first; it starts earlier than shown, see chat c{cid})\n\n"
+    else:
+        head = ""
     return head + body + (f"\n(cut; the whole turn is in chat c{cid})" if cut else "")
 
 
@@ -609,7 +642,7 @@ def local_dismissals(st):
     computer does not offer the same flag to its own sessions (48-42579)."""
     return sorted(k for k, it in st["items"].items()
                   if it.get("source") == "flag" and it.get("state") == "dismissed" and it.get("still_flagged")
-                  and not it.get("withdrawn") and not it.get("dismissed_by") and not it.get("probe")
+                  and it.get("kept_flag") and not it.get("withdrawn") and not it.get("dismissed_by") and not it.get("probe")
                   and not it.get("flag_closed"))
 
 
@@ -811,7 +844,7 @@ def poll_flags(cfg, dj, now=None):
     st_probes = set(live_probes(before, now))
     # Network reads happen here, outside the state lock (hooks take it): the flagging turn of each new flag that is
     # ready to deliver, and a check on every open hand-off whose flag vanished from the list.
-    turns, live_now = {}, set()
+    turns, live_now, deferred = {}, set(), set()
     for c in rows:
         cid = str(c.get("id") or "")
         key = f"chat:{cid}@{str(c.get('action_required_on') or '').replace(' ', 'T')}"
@@ -823,6 +856,9 @@ def poll_flags(cfg, dj, now=None):
                          for p in fresh_peers(before, now))
         if (cid and key not in before["items"] and not waiting and not peer_probe
                 and not is_probe(cid, c.get("action_required_on"), st_probes) and hasattr(dj, "recent_exchange")):
+            if len(turns) >= TURN_READS_PER_PASS:
+                deferred.add(key)                  # read on a later pass, never sent without its turn
+                continue
             try:
                 turns[key] = dj.recent_exchange(cid)
             except Exception as e:  # noqa: BLE001  (the last message still goes out)
@@ -848,7 +884,7 @@ def poll_flags(cfg, dj, now=None):
                 continue
             key = f"chat:{cid}@{str(c.get('action_required_on') or '').replace(' ', 'T')}"     # no spaces: it is typed in a shell
             live_keys.add(key)
-            if key in items:
+            if key in items or key in deferred:
                 continue
             tc = c.get("task_context") if isinstance(c.get("task_context"), dict) else {}
             task = tc.get("task_id") or ""
@@ -1100,14 +1136,17 @@ def sh_quote(s):
 def daemon(cfg, dj=None, once=False, sleep=time.sleep):
     dj = dj or DevJock(cfg)
     log(f"daemon up: task {cfg['handoff_task']}, default session {cfg.get('default_session')}")
-    backoff = 0
+    backoff, flag_backoff, flag_next = 0, 0, 0.0
     while True:
         try:
-            if cfg.get("flag_handoffs", True):
+            if cfg.get("flag_handoffs", True) and time.time() >= flag_next:
                 try:
                     poll_flags(cfg, dj)
+                    flag_backoff = 0
                 except Exception as e:  # noqa: BLE001  (a bad flag list must not stop answers being posted)
-                    log(f"flag poll failed: {str(e)[:300]}")
+                    flag_backoff = min(600, max(60, flag_backoff * 2))
+                    flag_next = time.time() + flag_backoff
+                    log(f"flag poll failed (next try in {flag_backoff}s): {str(e)[:300]}")
             if cfg.get("blog_handoffs"):
                 poll(cfg, dj)
             flush(cfg, dj)
@@ -1262,7 +1301,7 @@ def dismiss(key, close_flag=False):
         if not it:
             raise SystemExit(f"no hand-off {key}")
         if it.get("state") in ("received", "delivered", "acked"):
-            it.update(state="dismissed", dismissed_at=time.time())
+            it.update(state="dismissed", dismissed_at=time.time(), kept_flag=True)
             log(f"dismissed {key}")
         if close_flag and it.get("state") == "dismissed":
             it.update(flag_closed=True, still_flagged=False)   # the chat needs nobody: `done` refuses it now
@@ -1333,6 +1372,7 @@ def done(key, result, cfg=None, dj=None):
             raise SystemExit(f"{key} is not a hand-off delivered to a session (run `pending`)")
         if (it.get("state") == "closed" or (it.get("state") == "dismissed"
                                              and (it.get("withdrawn") or it.get("dismissed_by")
+                                                  or not it.get("kept_flag")       # an older version cleared it
                                                   or not it.get("still_flagged", True)))):
             raise SystemExit(f"{key} is already closed ({it.get('why') or it.get('state')}); nothing is posted")
         if it.get("flag_closed"):
