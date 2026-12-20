@@ -1339,6 +1339,19 @@ class TestReceivingSide(Base):
         self.assertIn("Should I renew the domain for $20?", text)
         self.assertIn("e" * 400, text)
 
+    def test_a_single_message_cut_in_the_preview_is_sent_whole(self):
+        """CodeRabbit on PR 24: one agent message whose preview was cut keeps its ask."""
+        full = "w" * 900 + " Should I renew the domain for $20?"
+        self.assertEqual(L.exchange_text([("agent", full)], full[:300] + "…", 4), full)
+        self.assertEqual(L.exchange_text([("agent", "short ask?")], "short ask?", 4), "short ask?")
+
+    def test_a_huge_single_message_keeps_its_start_and_its_end(self):
+        text = L.exchange_text([("agent", "REPORT " + "r" * 39000 + " Should I renew?")], "REPORT r", 6)
+        self.assertLess(len(text), L.EXCHANGE_MAX + 200)
+        self.assertIn("REPORT", text)
+        self.assertIn("Should I renew?", text)
+        self.assertIn("middle cut; see chat c6", text)
+
     def test_a_huge_last_message_keeps_its_start_and_its_end(self):
         text = L.exchange_text([("agent", "e" * 600), ("agent", "REPORT " + "r" * 39000 + " Should I renew?")], "x", 3)
         self.assertLess(len(text), 2 * L.EXCHANGE_MAX + 800)
@@ -1394,6 +1407,16 @@ class TestReceivingSide(Base):
         self.assertEqual(sum(k in self.items() for k in keys), L.TURN_READS_PER_PASS)   # the rest are not sent bare
         L.poll_flags(self.cfg, self.dj)
         self.assertTrue(all(k in self.items() and "b" in self.items()[k]["text"] for k in keys))
+
+    def test_done_refuses_a_dismissed_blog_handoff(self):
+        """CodeRabbit on PR 24: a dismissed blog hand-off has no acknowledgement to answer under."""
+        with L.locked_state() as st:
+            st["items"]["blog:4242"] = {"state": "dismissed", "source": "blog", "kept_flag": True,
+                                        "still_flagged": True, "dismissed_at": L.time.time()}
+        with self.assertRaises(SystemExit) as c:
+            L.done("blog:4242", "answer", self.cfg, self.dj)
+        self.assertIn("dismissed", str(c.exception))
+        self.assertEqual(L.read_state()["items"]["blog:4242"]["state"], "dismissed")
 
     def test_done_refuses_a_dismissal_from_an_older_version(self):
         k = self.flag(950, "ask")

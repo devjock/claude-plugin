@@ -388,10 +388,16 @@ def exchange_text(exchange, last_message, cid):
     started the turn as context. Falls back to the chat's last agent message."""
     agent = [t for r, t in exchange if r == "agent"]
     earlier = any(r == "earlier" for r, _ in exchange)
-    if len(agent) <= 1 and not earlier:
-        return last_message
     if not agent:
         return last_message
+    if len(agent) == 1 and not earlier:
+        full = agent[0]
+        if len(full) <= len(last_message or ""):   # the preview already holds the whole message
+            return last_message
+        if len(full) > EXCHANGE_MAX:               # a huge single message: its start and its end (where the ask is)
+            half = EXCHANGE_MAX // 2
+            return full[:half] + f" … (middle cut; see chat c{cid}) … " + full[-half:]
+        return full                                # the preview was cut; the whole message is better
     most = EXCHANGE_MAX // 400
     if len(agent) > most:                          # a very long turn: its first messages and its last ones
         agent = agent[:2] + [f"… ({len(agent) - most + 1} messages left out; see chat c{cid})"] + agent[-(most - 3):]
@@ -1383,8 +1389,10 @@ def done(key, result, cfg=None, dj=None):
             raise SystemExit(f"{key} is already closed ({it.get('why') or it.get('state')}); nothing is posted")
         if it.get("flag_closed"):
             raise SystemExit(f"{key} was dismissed with --close-flag; nothing is posted")
-        if it.get("state") == "dismissed":         # dismissed here, chat still flagged: answering it after all
-            it["state"] = "acked"
+        if it.get("state") == "dismissed":
+            if it.get("source") != "flag":         # a dismissed blog hand-off has no ack to answer under
+                raise SystemExit(f"{key} was dismissed; nothing is posted")
+            it["state"] = "acked"                  # dismissed here, chat still flagged: answering it after all
         if it.get("state") == "done":
             raise SystemExit(f"{key} is already done (result blog {it.get('result_blog_id')})")
         it["result"] = result.strip()
