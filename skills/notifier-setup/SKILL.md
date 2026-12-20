@@ -17,11 +17,15 @@ with `python3`). It needs the user's DevJock sign-in: if any command says "not s
 - The launchd agent `ai.devjock.local-listener` reads the user's flagged chats (every 30 s). Each one goes to the
   Claude Code session of the chat's task: the hand-off task's default session, a task added with `--also-task`, or
   the `--flag-default-session` (the user's EA) for every other task. The plugin's hooks wake that session with the
-  chat's last message and a link to the chat.
+  agent's whole flagging turn (every agent message since the message that started it) and a link to the chat.
 - The session does the work, or tells the user and gets their answer, then runs `L done <key> --result "..."`.
   The answer is posted **into that chat** as the user. That clears the flag and gives the cloud agent its turn, so
-  the chat never stays open and unanswered. `L dismiss <key>` clears the flag with no answer.
-- A flag set again later is a new hand-off. A flag cleared in DevJock before delivery withdraws it.
+  the chat never stays open and unanswered. The session answers only with `done`, never through another chat.
+  `L dismiss <key>` stops the reminders and leaves the chat flagged for the person; `L dismiss <key> --close-flag`
+  also clears the flag, for a chat that needs nobody.
+- A flag set again later is a new hand-off. A flag cleared in DevJock (checked on the chat itself, not only by its
+  absence from the flagged list) withdraws an undelivered hand-off and closes a delivered one: `done` then refuses
+  it and nothing is posted.
 - `L tell [--session name] "text"` puts a message in front of a local session from this computer. Nothing is
   posted anywhere and no answer is expected.
 - **Security: a flagged chat's last message drives a local session.** Any agent with access to a workspace the user
