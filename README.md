@@ -45,6 +45,13 @@ The pattern is `devjock_{task_id}_{name}`: `devjock`, the task id, and one short
 
 Ask Claude to "make me a checklist" or "check off item 4" and the **checklist-manager** skill keeps an ordered, checkable list as a DevJock memory. Python edits the list, never the model, so item text cannot be rewritten by accident. Works in Claude Code and the Code tab on macOS and Windows.
 
+## The DevJock Worker App (alpha)
+
+A desktop app that shows your DevJock workers in one window, each with its own Claude Code session, and lights up
+or speaks when a worker needs you. Say "install the worker app" (the **worker-app-setup** skill). It downloads the
+installer for your computer from this repository's releases, checks it against the published checksum and installs
+it. Mac, Windows and Linux.
+
 ## Local partner listener (cloud hand-offs to Claude Code)
 
 DevJock cloud agents can hand work to your Claude Code sessions. Say "set up the notifier" (the **notifier-setup**
